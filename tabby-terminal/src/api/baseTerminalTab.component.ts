@@ -7,6 +7,7 @@ import { BaseSession } from '../session'
 
 import { Frontend } from '../frontends/frontend'
 import { XTermFrontend, XTermWebGLFrontend } from '../frontends/xtermFrontend'
+import { shouldArmClearSuppression } from '../frontends/clearSuppression'
 import { shouldUseWebGL } from '../frontends/webglSupport'
 import { ResizeEvent, BaseTerminalProfile } from './interfaces'
 import { TerminalDecorator } from './decorator'
@@ -506,8 +507,18 @@ export class BaseTerminalTabComponent<P extends BaseTerminalProfile> extends Ses
                 // clear-on-connect path) gets a chance to wipe the scrollback.
                 this.hasRestoredState = true
                 // Swallow the ConPTY initial clear so it cannot wipe the
-                // freshly restored scrollback (Windows local sessions).
-                if (this.frontend instanceof XTermFrontend) {
+                // freshly restored scrollback. Only a *newly started* Windows
+                // local session sends that clear: other restored sessions
+                // (SSH/telnet/serial, or a live local PTY moved between
+                // windows) would leave the flag armed and lose their first
+                // user-issued `clear` instead. See clearSuppression.ts.
+                if (this.frontend instanceof XTermFrontend
+                    && shouldArmClearSuppression(
+                        this.hostApp.platform === Platform.Windows,
+                        this.profile.type,
+                        !!this.terminalModes,
+                    )
+                ) {
                     this.frontend.armClearSuppression()
                 }
             }
