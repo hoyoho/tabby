@@ -418,6 +418,24 @@ export class XTermFrontend extends Frontend {
         this.xterm.open(host)
         this.opened = true
 
+        // Register the mouse/drag listeners before the async startup below.
+        // Switching to a session focuses it and attaches its frontend in the
+        // same mousedown (the workspace's capture handler); a middle-click at
+        // that moment must reach mouseEvent$ immediately, or the click that
+        // focused the pane is lost before pasteOnMiddleClick can run. The
+        // listeners only forward DOM events, so they are safe as soon as
+        // xterm.open() has created the terminal element.
+        this.addHostListener('dragover', (event: any) => this.dragOver.next(event))
+        this.addHostListener('drop', event => this.drop.next(event))
+
+        this.addHostListener('mousedown', event => this.mouseEvent.next(event))
+        this.addHostListener('mouseup', event => this.mouseEvent.next(event))
+        this.addHostListener('mousewheel', event => this.mouseEvent.next(event as MouseEvent))
+        this.addHostListener('contextmenu', event => {
+            event.preventDefault()
+            event.stopPropagation()
+        })
+
         // While broadcast-forced, a real blur (clicking another terminal)
         // clears xterm's focus state — re-assert it on the next tick, after
         // xterm's own blur handler (registered during open()) ran.
@@ -556,17 +574,6 @@ export class XTermFrontend extends Frontend {
                 }
                 requestAnimationFrame(() => this.updatePinnedState())
             })
-
-        this.addHostListener('dragover', (event: any) => this.dragOver.next(event))
-        this.addHostListener('drop', event => this.drop.next(event))
-
-        this.addHostListener('mousedown', event => this.mouseEvent.next(event))
-        this.addHostListener('mouseup', event => this.mouseEvent.next(event))
-        this.addHostListener('mousewheel', event => this.mouseEvent.next(event as MouseEvent))
-        this.addHostListener('contextmenu', event => {
-            event.preventDefault()
-            event.stopPropagation()
-        })
 
         this.resizeObserver = new window['ResizeObserver'](() => this.resizeHandler())
         this.resizeObserver.observe(host)
