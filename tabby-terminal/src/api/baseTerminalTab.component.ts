@@ -889,12 +889,14 @@ export class BaseTerminalTabComponent<P extends BaseTerminalProfile> extends Ses
 
         this.termContainerSubscriptions.subscribe(this.frontend.mouseEvent$, event => {
             if (event.type === 'mousedown') {
-                if (event.which === 2) {
-                    if (this.config.store.terminal.pasteOnMiddleClick) {
+                if (event.button === 1) {
+                    event.preventDefault()
+                    if (this.config.store.terminal.pasteOnMiddleClick &&
+                        !event.ctrlKey && !event.shiftKey && !event.altKey && !event.metaKey) {
+                        // Consume the same press the document uses for middle-button shortcuts.
+                        event.stopPropagation()
                         this.paste()
                     }
-                    event.preventDefault()
-                    event.stopPropagation()
                     return
                 }
                 if (event.which === 3 || event.which === 1 && event.ctrlKey) {

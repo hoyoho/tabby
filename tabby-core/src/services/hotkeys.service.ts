@@ -11,7 +11,7 @@ interface PastKeystroke {
 }
 
 const WHEEL_EVENT_INTERVAL_MS = 250
-const HANDLED_EVENT_NAMES = ['keydown', 'keyup', 'wheel', 'mouseup', 'auxclick']
+const HANDLED_EVENT_NAMES = ['keydown', 'keyup', 'wheel', 'mousedown']
 
 @Injectable({ providedIn: 'root' })
 export class HotkeysService {
@@ -84,7 +84,7 @@ export class HotkeysService {
             this.hotkeyDescriptions = hotkeys
 
             const registerEvent = (
-                eventType: 'keydown'|'keyup'|'wheel'|'mouseup'|'auxclick',
+                eventType: 'keydown'|'keyup'|'wheel'|'mousedown',
                 filterEvent?: (event: KeyboardEvent|WheelEvent|MouseEvent) => boolean,
             ) => {
                 document.addEventListener(eventType, event => {
@@ -103,8 +103,7 @@ export class HotkeysService {
             registerEvent('keydown')
             registerEvent('keyup')
             registerEvent('wheel')
-            registerEvent('mouseup', event => 'button' in event && event.button === 1)
-            registerEvent('auxclick', event => 'button' in event && event.button === 1)
+            registerEvent('mousedown', event => 'button' in event && event.button === 1)
         })
 
         // deprecated legacy EventEmitter channels, bridged onto the Subject
@@ -186,7 +185,7 @@ export class HotkeysService {
             this.pressedKeyTimestamps.clear()
             this.removePressedKey(keyName)
         }
-        if (eventName === 'wheel' || eventName === 'mouseup' || eventName === 'auxclick') {
+        if (eventName === 'wheel' || eventName === 'mousedown') {
             this.updateModifiers(eventData)
             this.addPressedKey(keyName, eventData)
             const keystroke = getKeystrokeName([...this.pressedKeys])
@@ -211,7 +210,7 @@ export class HotkeysService {
             if (matched) {
                 if (this.recognitionPhase) {
                     this.emitHotkeyOn(matched)
-                    if (eventName === 'wheel' || eventName === 'mouseup' || eventName === 'auxclick') {
+                    if (eventName === 'wheel' || eventName === 'mousedown') {
                         this.emitHotkeyOff(matched)
                     }
                 }
@@ -229,7 +228,7 @@ export class HotkeysService {
             this.pushKeyEvent('keyup', nativeEvent)
         }
 
-        if (eventName === 'wheel' || eventName === 'mouseup' || eventName === 'auxclick') {
+        if (eventName === 'wheel' || eventName === 'mousedown') {
             this.recognitionPhase = false
             this.pressedKeys.clear()
             this.pressedKeyTimestamps.clear()

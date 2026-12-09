@@ -32,7 +32,7 @@ export type KeyName = string
 export type Keystroke = string
 
 export function getKeyName (event: KeyEventData): KeyName {
-    if (event.eventName === 'mouseup' || event.eventName === 'auxclick') {
+    if (event.eventName === 'mousedown') {
         if (event.button === 1) {
             return 'MiddleClick'
         }
