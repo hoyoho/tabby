@@ -233,6 +233,13 @@ body.vibrancy {
     --frost-blur: 16px;
     --frost-tint: color-mix(in srgb, var(--theme-bg-more-solid, var(--theme-bg-more)) 80%, transparent);
 
+    // Native select popups need their own opaque, contrasting option colors.
+    select option,
+    select optgroup {
+        color: var(--bs-body-color);
+        background-color: var(--bs-body-bg);
+    }
+
     .dropdown-menu,
     .app-menu-submenu,
     .modal-content,
