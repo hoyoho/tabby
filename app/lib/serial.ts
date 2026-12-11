@@ -28,8 +28,8 @@ class SerialConnection extends HostedConnection {
     private port: SerialPortStream
     private opened = false
 
-    constructor (id: string, app: Application, options: SerialSpawnOptions) {
-        super(id, app)
+    constructor (id: string, app: Application, options: SerialSpawnOptions, initialAttacher?: number) {
+        super(id, app, initialAttacher)
         this.port = new SerialPortStream({
             binding: autoDetect(),
             path: options.port,
@@ -45,18 +45,18 @@ class SerialConnection extends HostedConnection {
         })
         this.port.on('open', () => {
             this.opened = true
-            this.broadcast('open')
+            this.emit('open')
         })
-        this.port.on('data', data => this.broadcast('data', data))
-        this.port.on('end', () => this.broadcast('end'))
-        this.port.on('error', error => this.broadcast('error', error.message))
+        this.port.on('data', data => this.emit('data', data))
+        this.port.on('end', () => this.emit('end'))
+        this.port.on('error', error => this.emit('error', error.message))
         this.port.on('close', () => {
             this.closed = true
-            this.broadcast('close')
+            this.emit('close')
             this.notifyClosed()
         })
         this.port.open(error => {
-            // The 'error' event already broadcast the failure — just make sure
+            // The 'error' event already emitted the failure — just make sure
             // the registry entry does not leak.
             if (error) {
                 this.destroy()
@@ -92,10 +92,9 @@ export class SerialManager {
         ipcMain.on('serial:spawn', (event, options: SerialSpawnOptions) => {
             const id = uuidv4().toString()
             event.returnValue = id
-            const conn = new SerialConnection(id, app, options)
+            const conn = new SerialConnection(id, app, options, event.sender.id)
             // eslint-disable-next-line @typescript-eslint/no-dynamic-delete
             conn.bindCleanup(() => delete this.connections[id])
-            conn.attachers.add(event.sender.id)
             this.connections[id] = conn
         })
 

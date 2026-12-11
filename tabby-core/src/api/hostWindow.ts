@@ -35,5 +35,9 @@ export abstract class HostWindowService {
     bringToFront (): void { }
 
     // eslint-disable-next-line @typescript-eslint/no-empty-function
-    flashFrame (): void { }
+    flashFrame (_flag?: boolean): void { }
+
+    isFocused (): boolean {
+        return typeof document !== 'undefined' && document.hasFocus()
+    }
 }

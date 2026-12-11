@@ -1,4 +1,3 @@
-import type { BrowserWindow, TouchBar } from 'electron'
 import { Injectable, Inject, NgZone } from '@angular/core'
 import { BootstrapData, BOOTSTRAP_DATA, HostWindowService } from 'tabby-core'
 import { ElectronService } from '../services/electron.service'
@@ -8,6 +7,15 @@ export interface Bounds {
     y: number
     width: number
     height: number
+}
+
+interface WindowStateSnapshot {
+    isMaximized: boolean
+    isFocused: boolean
+    isDestroyed: boolean
+    bounds: Bounds
+    position: [number, number]
+    minimumSize: [number, number]
 }
 
 @Injectable({ providedIn: 'root' })
@@ -57,19 +65,15 @@ export class ElectronHostWindow extends HostWindowService {
             this._isMaximized = false
         }))
 
-        this._isMaximized = this.getWindow().isMaximized()
-    }
-
-    getWindow (): BrowserWindow {
-        return this.electron.BrowserWindow.fromId(this.bootstrapData.windowID)!
+        this._isMaximized = bootstrapData.isMaximized
     }
 
     openDevTools (): void {
-        this.getWindow().webContents.openDevTools({ mode: 'undocked' })
+        this.electron.ipcRenderer.send('window-open-devtools')
     }
 
     reload (): void {
-        this.getWindow().reload()
+        this.electron.ipcRenderer.send('window-reload')
     }
 
     setTitle (title?: string): void {
@@ -77,7 +81,7 @@ export class ElectronHostWindow extends HostWindowService {
     }
 
     toggleFullscreen (): void {
-        this.getWindow().setFullScreen(!this._isFullscreen)
+        this.electron.ipcRenderer.send('window-set-fullscreen', !this._isFullscreen)
     }
 
     minimize (): void {
@@ -89,11 +93,7 @@ export class ElectronHostWindow extends HostWindowService {
     }
 
     toggleMaximize (): void {
-        if (this.getWindow().isMaximized()) {
-            this.getWindow().unmaximize()
-        } else {
-            this.getWindow().maximize()
-        }
+        this.electron.ipcRenderer.send('window-toggle-maximize')
     }
 
     close (): void {
@@ -108,10 +108,6 @@ export class ElectronHostWindow extends HostWindowService {
         this.electron.ipcRenderer.send('window-set-always-on-top', flag)
     }
 
-    setTouchBar (touchBar: TouchBar): void {
-        this.getWindow().setTouchBar(touchBar)
-    }
-
     setTrafficLightPosition (x: number, y: number): void {
         this.electron.ipcRenderer.send('window-set-traffic-light-position', x, y)
     }
@@ -124,7 +120,35 @@ export class ElectronHostWindow extends HostWindowService {
         this.electron.ipcRenderer.send('window-bring-to-front')
     }
 
-    flashFrame (): void {
-        this.electron.ipcRenderer.send('window-flash-frame')
+    flashFrame (flag = true): void {
+        this.electron.ipcRenderer.send('window-flash-frame', flag)
+    }
+
+    isFocused (): boolean {
+        return this.getWindowState()?.isFocused ?? false
+    }
+
+    isDestroyed (): boolean {
+        return this.getWindowState()?.isDestroyed ?? true
+    }
+
+    getBounds (): Bounds|null {
+        return this.getWindowState()?.bounds ?? null
+    }
+
+    getPosition (): [number, number] {
+        return this.getWindowState()?.position ?? [0, 0]
+    }
+
+    setPosition (x: number, y: number): void {
+        this.electron.ipcRenderer.send('window-set-position', x, y)
+    }
+
+    getMinimumSize (): [number, number] {
+        return this.getWindowState()?.minimumSize ?? [0, 0]
+    }
+
+    private getWindowState (): WindowStateSnapshot|null {
+        return this.electron.ipcRenderer.sendSync('window-get-state')
     }
 }

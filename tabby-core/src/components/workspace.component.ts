@@ -1984,6 +1984,8 @@ export class WorkspaceComponent extends TopLevelTab implements AfterViewInit, On
  * that reference the old class keep compiling (and `instanceof` keeps working).
  */
 export const SplitTabComponent = WorkspaceComponent
+// eslint-disable-next-line @typescript-eslint/no-redeclare, @typescript-eslint/no-type-alias
+export type SplitTabComponent = WorkspaceComponent
 
 /** @hidden */
 @Injectable({ providedIn: 'root' })

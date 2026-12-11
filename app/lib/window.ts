@@ -2,7 +2,6 @@ import * as glasstron from 'glasstron'
 import { Subject, Observable, debounceTime } from 'rxjs'
 import { BrowserWindow, app, ipcMain, IpcMainEvent, Rectangle, Menu, screen, BrowserWindowConstructorOptions, TouchBar, nativeImage, WebContents, nativeTheme } from 'electron'
 import ElectronConfig = require('electron-config')
-import { enable as enableRemote } from '@electron/remote/main'
 import * as os from 'os'
 import * as path from 'path'
 import macOSRelease from 'macos-release'
@@ -185,8 +184,6 @@ export class Window {
                 this.hide()
             }
         })
-
-        enableRemote(this.window.webContents)
 
         this.window.loadFile(path.join(app.getAppPath(), 'dist', 'index.html'))
 
@@ -537,6 +534,11 @@ export class Window {
                 windowID: this.window.id,
                 isMainWindow: this.isMainWindow,
                 userPluginsPath: this.application.userPluginsPath,
+                appVersion: app.getVersion(),
+                appPath: app.getAppPath(),
+                userDataPath: app.getPath('userData'),
+                isMaximized: this.window.isMaximized(),
+                shouldUseDarkColors: nativeTheme.shouldUseDarkColors,
             })
         })
 
@@ -665,9 +667,59 @@ export class Window {
             this.window?.setProgressBar(value, { mode: value < 0 ? 'none' : 'normal' })
         })
 
-        this.on('window-flash-frame', () => {
-            if (this.window && !this.window.isFocused()) {
+        this.on('window-flash-frame', (_event, flag = true) => {
+            if (!this.window) {
+                return
+            }
+            if (!flag) {
+                this.window.flashFrame(false)
+            } else if (!this.window.isFocused()) {
                 this.window.flashFrame(true)
+            }
+        })
+
+        this.on('window-open-devtools', () => {
+            this.window?.webContents.openDevTools({ mode: 'undocked' })
+        })
+
+        this.on('window-reload', () => {
+            this.window?.reload()
+        })
+
+        this.on('window-set-fullscreen', (_event, flag?: boolean) => {
+            if (!this.window) {
+                return
+            }
+            this.window.setFullScreen(flag ?? !this.window.isFullScreen())
+        })
+
+        this.on('window-toggle-maximize', () => {
+            if (!this.window) {
+                return
+            }
+            if (this.window.isMaximized()) {
+                this.window.unmaximize()
+            } else {
+                this.window.maximize()
+            }
+        })
+
+        this.on('window-set-position', (_event, x: number, y: number) => {
+            this.window?.setPosition(Math.round(x), Math.round(y))
+        })
+
+        this.on('window-get-state', event => {
+            if (!this.window || this.window.isDestroyed()) {
+                event.returnValue = null
+                return
+            }
+            event.returnValue = {
+                isMaximized: this.window.isMaximized(),
+                isFocused: this.window.isFocused(),
+                isDestroyed: false,
+                bounds: this.window.getBounds(),
+                position: this.window.getPosition(),
+                minimumSize: this.window.getMinimumSize(),
             }
         })
     }

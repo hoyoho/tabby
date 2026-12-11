@@ -15,7 +15,6 @@
     "watch": "webpack --progress --color --watch"
   },
   "dependencies": {
-    "@electron/remote": "^2",
     "@luminati-io/socksv5": "^0.0.7",
     "@npmcli/arborist": "^9",
     "@serialport/stream": "11.0.1",

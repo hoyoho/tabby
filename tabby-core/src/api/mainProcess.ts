@@ -28,4 +28,9 @@ export interface BootstrapData {
     windowID: number
     installedPlugins: PluginInfo[]
     userPluginsPath: string
+    appVersion: string
+    appPath: string
+    userDataPath: string
+    isMaximized: boolean
+    shouldUseDarkColors: boolean
 }

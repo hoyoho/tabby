@@ -1,18 +1,17 @@
 #!/usr/bin/env node
+import os from 'node:os'
+import { promisify } from 'node:util'
 import * as vars from './vars.mjs'
 import log from 'npmlog'
 import webpack from 'webpack'
-import { promisify } from 'node:util'
 
-// Build plugins first so that app bundles pick up fresh plugin output
-const configs = [
-    ...vars.allPackages.map(x => `../${x}/webpack.config.mjs`),
+const pluginConfigs = vars.allPackages.map(x => `../${x}/webpack.config.mjs`)
+const appConfigs = [
     '../app/webpack.config.main.mjs',
     '../app/webpack.config.mjs',
-];
+]
 
 const watch = process.argv.includes('--watch')
-
 const watching = []
 
 function exit () {
@@ -24,12 +23,34 @@ function exit () {
     process.exit(0)
 }
 
-(async () => {
+async function compileConfig (configPath) {
+    log.info('build', configPath)
+    const cfg = (await import(configPath)).default()
+    const stats = await promisify(webpack)(cfg)
+    console.log(stats.toString({ colors: true, preset: 'minimal' }))
+    if (stats.hasErrors()) {
+        throw new Error(`${configPath} failed with webpack errors`)
+    }
+    log.info('build', `${configPath} ok`)
+}
+
+async function runPool (items, concurrency, worker) {
+    let cursor = 0
+    const workers = Array.from({ length: Math.min(concurrency, items.length) }, async () => {
+        while (cursor < items.length) {
+            const index = cursor++
+            await worker(items[index])
+        }
+    })
+    await Promise.all(workers)
+}
+
+;(async () => {
     try {
-        for (const c of configs) {
-            log.info('build', c)
-            const cfg = (await import(c)).default()
-            if (watch) {
+        if (watch) {
+            for (const c of [...pluginConfigs, ...appConfigs]) {
+                log.info('build', c)
+                const cfg = (await import(c)).default()
                 log.info('build', `watching ${c} (incremental; Ctrl+C to stop)`)
                 watching.push(webpack({ ...cfg, watch: true }, (err, stats) => {
                     if (err) {
@@ -43,18 +64,19 @@ function exit () {
                         log.info('build', `${c} rebuilt ok`)
                     }
                 }))
-            } else {
-                const stats = await promisify(webpack)(cfg)
-                console.log(stats.toString({ colors: true }))
-                if (stats.hasErrors()) {
-                    process.exit(1)
-                }
             }
-        }
-        if (watch) {
             process.on('SIGINT', exit)
             process.on('SIGTERM', exit)
+            return
         }
+
+        const requested = Number(process.env.BUILD_CONCURRENCY)
+        const concurrency = Math.max(1, Math.min(Number.isFinite(requested) && requested > 0 ? requested : 4, os.cpus().length))
+        log.info('build', `compiling ${pluginConfigs.length} plugins with concurrency=${concurrency}`)
+        await runPool(pluginConfigs, concurrency, compileConfig)
+
+        log.info('build', 'compiling app main and renderer bundles')
+        await Promise.all(appConfigs.map(compileConfig))
     } catch (error) {
         log.error('build', String(error))
         process.exit(1)

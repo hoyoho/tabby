@@ -143,7 +143,6 @@ export default options => {
             ],
         },
         externals: [
-            '@electron/remote',
             '@serialport/bindings',
             '@serialport/bindings-cpp',
             'any-promise',

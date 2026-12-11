@@ -1,6 +1,5 @@
 import * as fs from 'mz/fs'
 import * as path from 'path'
-import * as remote from '@electron/remote'
 import { PluginInfo } from '../../tabby-core/src/api/mainProcess'
 import { PLUGIN_BLACKLIST } from './pluginBlacklist'
 
@@ -17,7 +16,7 @@ function normalizePath (p: string): string {
     return p
 }
 
-const builtinPluginsPath = process.env.TABBY_DEV ? path.dirname(remote.app.getAppPath()) : path.join((process as any).resourcesPath, 'builtin-plugins')
+let builtinPluginsPath = ''
 
 const cachedBuiltinModules = {
     '@angular/animations': require('@angular/animations'),
@@ -40,11 +39,10 @@ const cachedBuiltinModules = {
     'zone.js': require('zone.js'),
 }
 
-// The web host is a plugin package but is never loaded into the desktop app.
 const manifest = require('../../plugins.json') as { builtin: string[] }
 const builtinModules = [
     ...Object.keys(cachedBuiltinModules),
-    ...manifest.builtin.filter(name => name !== 'tabby-web'),
+    ...manifest.builtin,
 ]
 
 const originalRequire = (global as any).require
@@ -65,7 +63,8 @@ nodeModule.prototype.require = function (query: string) {
 
 export type ProgressCallback = (current: number, total: number) => void
 
-export function initModuleLookup (userPluginsPath: string): void {
+export function initModuleLookup (userPluginsPath: string, appPath: string): void {
+    builtinPluginsPath = process.env.TABBY_DEV ? path.dirname(appPath) : path.join((process as any).resourcesPath, 'builtin-plugins')
     global['module'].paths.map((x: string) => nodeModule.globalPaths.push(normalizePath(x)))
 
     const paths = []
@@ -75,10 +74,10 @@ export function initModuleLookup (userPluginsPath: string): void {
     // (see PluginManager). Listed first so a locally supplied copy wins over an
     // equally named npm install.
     paths.unshift(path.join(userPluginsPath, 'local'))
-    paths.unshift(path.join(remote.app.getAppPath(), 'node_modules'))
+    paths.unshift(path.join(appPath, 'node_modules'))
 
     if (process.env.TABBY_DEV) {
-        paths.unshift(path.dirname(remote.app.getAppPath()))
+        paths.unshift(path.dirname(appPath))
     }
 
     paths.unshift(builtinPluginsPath)

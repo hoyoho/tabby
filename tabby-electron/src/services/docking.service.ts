@@ -49,7 +49,7 @@ export class ElectronDockingService extends DockingService {
 
         const fill = this.config.store.appearance.dockFill <= 1 ? this.config.store.appearance.dockFill : 1
         const space = this.config.store.appearance.dockSpace <= 1 ? this.config.store.appearance.dockSpace : 1
-        const [minWidth, minHeight] = this.hostWindow.getWindow().getMinimumSize()
+        const [minWidth, minHeight] = this.hostWindow.getMinimumSize()
 
         if (dockSide === 'left' || dockSide === 'right') {
             newBounds.width = Math.max(minWidth, Math.round(fill * display.workArea.width))
@@ -100,10 +100,9 @@ export class ElectronDockingService extends DockingService {
      * `dockScreen`, a docked window always snaps to the screen that contains it.
      */
     private getCurrentScreen (): Display {
-        const window = this.hostWindow.getWindow()
-        if (!window.isDestroyed()) {
-            const bounds = window.getBounds()
-            if (bounds.width > 0 && bounds.height > 0) {
+        if (!this.hostWindow.isDestroyed()) {
+            const bounds = this.hostWindow.getBounds()
+            if (bounds && bounds.width > 0 && bounds.height > 0) {
                 return this.electron.screen.getDisplayMatching(bounds)
             }
         }
@@ -119,7 +118,7 @@ export class ElectronDockingService extends DockingService {
     }
 
     private repositionWindow () {
-        const [x, y] = this.hostWindow.getWindow().getPosition()
+        const [x, y] = this.hostWindow.getPosition()
         for (const screen of this.electron.screen.getAllDisplays()) {
             const bounds = screen.bounds
             if (x >= bounds.x && x <= bounds.x + bounds.width && y >= bounds.y && y <= bounds.y + bounds.height) {
@@ -127,6 +126,6 @@ export class ElectronDockingService extends DockingService {
             }
         }
         const screen = this.electron.screen.getPrimaryDisplay()
-        this.hostWindow.getWindow().setPosition(screen.bounds.x, screen.bounds.y)
+        this.hostWindow.setPosition(screen.bounds.x, screen.bounds.y)
     }
 }

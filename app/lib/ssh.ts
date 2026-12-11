@@ -200,7 +200,7 @@ class SSHConnection {
     }
 
     private emit (event: string, ...args: any[]): void {
-        this.app.broadcast(`ssh:${this.id}:${event}`, ...args)
+        this.app.sendToWebContents(this.attachers, `ssh:${this.id}:${event}`, ...args)
     }
 
     /** One-way user-facing notification; the owning renderer turns it into a toast. */
@@ -223,8 +223,8 @@ class SSHConnection {
         if (this.owner == null) {
             return
         }
-        const wc = webContents.getAllWebContents().find(w => w.id === this.owner && !w.isDestroyed())
-        if (!wc) {
+        const wc = webContents.fromId(this.owner)
+        if (!wc || wc.isDestroyed()) {
             // The owner disappeared between the ownership handoff and delivery:
             // fail the request instead of leaving the caller waiting forever.
             this.pendingCallbacks.delete(cbId)

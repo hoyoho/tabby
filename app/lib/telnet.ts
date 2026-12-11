@@ -14,17 +14,17 @@ class TelnetConnection extends HostedConnection {
     private socket: net.Socket
     // The TCP socket is never paused directly: once the queue is full the
     // kernel buffer fills and the TCP window closes, which damps the producer.
-    queue = new DataQueue(data => this.broadcast('data', data))
+    queue = new DataQueue(data => this.emit('data', data))
 
-    constructor (id: string, app: Application, host: string, port: number) {
-        super(id, app)
+    constructor (id: string, app: Application, host: string, port: number, initialAttacher?: number) {
+        super(id, app, initialAttacher)
         this.socket = net.connect(port, host)
-        this.socket.on('connect', () => this.broadcast('open'))
+        this.socket.on('connect', () => this.emit('open'))
         this.socket.on('data', data => this.queue.push(data))
-        this.socket.on('error', err => this.broadcast('error', err.message))
+        this.socket.on('error', err => this.emit('error', err.message))
         this.socket.on('close', () => {
             this.closed = true
-            this.broadcast('close')
+            this.emit('close')
             this.notifyClosed()
         })
     }
@@ -50,10 +50,9 @@ export class TelnetManager {
         ipcMain.on('telnet:spawn', (event, host, port) => {
             const id = uuidv4().toString()
             event.returnValue = id
-            const conn = new TelnetConnection(id, app, host, port)
+            const conn = new TelnetConnection(id, app, host, port, event.sender.id)
             // eslint-disable-next-line @typescript-eslint/no-dynamic-delete
             conn.bindCleanup(() => delete this.connections[id])
-            conn.attachers.add(event.sender.id)
             this.connections[id] = conn
         })
 

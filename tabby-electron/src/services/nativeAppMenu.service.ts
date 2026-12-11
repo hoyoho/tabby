@@ -39,7 +39,7 @@ export class NativeAppMenuService {
         if (this.hostApp.platform !== Platform.macOS) {
             return
         }
-        if (!force && !this.hostWindow.getWindow().isFocused()) {
+        if (!force && !this.hostWindow.isFocused()) {
             return
         }
         const template: any[] = []
@@ -55,7 +55,7 @@ export class NativeAppMenuService {
             })
         }
         template.push(this.windowMenu())
-        this.electron.Menu.setApplicationMenu(this.electron.Menu.buildFromTemplate(template))
+        this.electron.setApplicationMenu(template)
     }
 
     private applicationMenu (): any {

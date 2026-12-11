@@ -84,7 +84,7 @@ title-bar(
                     #activeTransfersDropdown='ngbDropdown'
                 )
                     button.btn.btn-secondary.btn-tab-bar(
-                        [hidden]='activeTransfers.length == 0',
+                        [hidden]='activeTransfers.length == 0 || app.isNativeTransfersMenuSuppressed',
                         [ngbTooltip]='"File transfers"|translate',
                         (dblclick)='$event.stopPropagation()',
                         ngbDropdownToggle

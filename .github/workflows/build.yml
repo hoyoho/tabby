@@ -88,7 +88,6 @@ jobs:
       env:
         ARCH: ${{matrix.arch}}
         GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        KEYGEN_TOKEN: ${{ secrets.KEYGEN_TOKEN }}
         CSC_LINK: ${{ secrets.CSC_LINK }}
         CSC_KEY_PASSWORD: ${{ secrets.CSC_KEY_PASSWORD }}
         APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
@@ -233,14 +232,9 @@ jobs:
       run: scripts/build-linux.mjs
       env:
         GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        KEYGEN_TOKEN: ${{ secrets.KEYGEN_TOKEN }}
         USE_HARD_LINKS: false
         USE_SYSTEM_FPM: true
         # DEBUG: electron-builder,electron-builder:*
-
-    - name: Build web resources (amd64 only)
-      run: zsh -c 'tar czf tabby-web.tar.gz (tabby-*|web)/dist'
-      if: matrix.build-arch == 'x64'
 
     - name: Upload symbols (amd64 only)
       run: |
@@ -292,13 +286,6 @@ jobs:
       with:
         name: Linux tarball (${{matrix.arch}})
         path: dist/*.tar.gz
-
-    - uses: actions/upload-artifact@master
-      name: Upload web tarball (amd64 only)
-      with:
-        name: Web tarball
-        path: tabby-web.tar.gz
-      if: matrix.build-arch == 'x64'
 
   Windows-Build:
     runs-on: windows-2022
@@ -440,7 +427,6 @@ jobs:
       env:
         ARCH: ${{matrix.arch}}
         GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        KEYGEN_TOKEN: ${{ secrets.KEYGEN_TOKEN }}
         SM_CLIENT_CERT_PASSWORD: ${{ secrets.SM_CLIENT_CERT_PASSWORD }}
         SM_PUBLISHER_NAME: ${{ secrets.SM_PUBLISHER_NAME }}
         SM_API_KEY: ${{ secrets.SM_API_KEY }}

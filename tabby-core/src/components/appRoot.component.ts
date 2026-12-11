@@ -214,7 +214,9 @@ export class AppRootComponent {
 
         platform.fileTransferStarted$.subscribe(transfer => {
             this.activeTransfers.push(transfer)
-            this.activeTransfersDropdown.open()
+            if (!this.app.isNativeTransfersMenuSuppressed) {
+                this.activeTransfersDropdown.open()
+            }
         })
 
         config.ready$.toPromise().then(async () => {

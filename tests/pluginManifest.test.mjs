@@ -7,7 +7,6 @@ const appPackage = JSON.parse(fs.readFileSync(new URL('../app/package.json', imp
 
 test('plugin manifest has no duplicate package names', () => {
     assert.equal(new Set(manifest.builtin).size, manifest.builtin.length)
-    assert.equal(new Set(manifest.extraPackages).size, manifest.extraPackages.length)
 })
 
 test('every builtin plugin directory exists', () => {
@@ -17,13 +16,7 @@ test('every builtin plugin directory exists', () => {
 })
 
 test('app peerDependencies cover every desktop builtin plugin', () => {
-    for (const name of manifest.builtin.filter(name => name !== 'tabby-web')) {
+    for (const name of manifest.builtin) {
         assert.ok(appPackage.peerDependencies[name], `${name} is missing from app/package.json peerDependencies`)
-    }
-})
-
-test('extra build packages exist', () => {
-    for (const name of manifest.extraPackages) {
-        assert.ok(fs.existsSync(new URL(`../${name}/webpack.config.mjs`, import.meta.url)), `${name} has no webpack config`)
     }
 })

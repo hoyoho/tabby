@@ -1,6 +1,5 @@
-import { app, ipcMain, Menu, Tray, shell, screen, globalShortcut, MenuItemConstructorOptions } from 'electron'
+import { app, ipcMain, Menu, Tray, shell, screen, globalShortcut, MenuItemConstructorOptions, clipboard } from 'electron'
 import promiseIpc from 'electron-promise-ipc'
-import * as remote from '@electron/remote/main'
 import { spawnSync } from 'child_process'
 import { execFile } from 'mz/child_process'
 import * as path from 'path'
@@ -15,6 +14,7 @@ import { PTYManager } from './pty'
 import { TelnetManager } from './telnet'
 import { SSHConnectionManager } from './ssh'
 import { SerialManager } from './serial'
+import { HostBridge } from './hostBridge'
 import { logMainError } from './errors'
 
 export class Application {
@@ -23,6 +23,7 @@ export class Application {
     private telnetManager = new TelnetManager()
     private sshManager = new SSHConnectionManager()
     private serialManager = new SerialManager()
+    private hostBridge = new HostBridge()
     private windows: Window[] = []
     /** Most recently focused window; second-instance CLI args are routed to it. */
     private lastFocusedWindow: Window|null = null
@@ -39,8 +40,8 @@ export class Application {
 
     // eslint-disable-next-line @typescript-eslint/explicit-module-boundary-types
     constructor (public configStore: any) {
-        remote.initialize()
         registerProxyAuthHandler()
+        this.hostBridge.init(this)
         this.ptyManager.init(this)
         this.telnetManager.init(this)
         this.sshManager.init(this)
@@ -59,6 +60,14 @@ export class Application {
             for (const window of this.windows) {
                 window.applyConfigChange(this.configStore, event.sender)
             }
+        })
+
+        ipcMain.on('app:clipboard-read', event => {
+            event.returnValue = clipboard.readText()
+        })
+
+        ipcMain.on('app:clipboard-write', (_event, content) => {
+            clipboard.write(content)
         })
 
         ipcMain.on('app:register-global-hotkey', (_event, specs) => {
@@ -130,6 +139,7 @@ export class Application {
             this.sshManager.destroyAll()
             this.serialManager.destroyAll()
             this.ptyManager.destroyAll()
+            this.hostBridge.destroyAll()
         })
 
         app.on('window-all-closed', () => {
@@ -169,6 +179,7 @@ export class Application {
             this.sshManager.windowClosed(webContentsId)
             this.serialManager.windowClosed(webContentsId)
             this.ptyManager.windowClosed(webContentsId)
+            this.hostBridge.windowClosed(webContentsId)
             if (!this.windows.some(x => x.isMainWindow)) {
                 this.windows[0]?.makeMain()
                 this.windows[0]?.present()
@@ -233,6 +244,18 @@ export class Application {
     broadcast (event: string, ...args: any[]): void {
         for (const window of this.windows) {
             window.send(event, ...args)
+        }
+    }
+
+    sendToWebContents (webContentsIds: Iterable<number>, event: string, ...args: any[]): void {
+        const targets = webContentsIds instanceof Set ? webContentsIds : new Set(webContentsIds)
+        if (!targets.size) {
+            return
+        }
+        for (const window of this.windows) {
+            if (!window.isDestroyed() && targets.has(window.webContents.id)) {
+                window.send(event, ...args)
+            }
         }
     }
 

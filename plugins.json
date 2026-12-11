@@ -3,7 +3,6 @@
     "tabby-core",
     "tabby-settings",
     "tabby-terminal",
-    "tabby-web",
     "tabby-community-color-schemes",
     "tabby-ssh",
     "tabby-serial",
@@ -13,10 +12,6 @@
     "tabby-plugin-manager",
     "tabby-linkifier",
     "tabby-auto-sudo-password"
-  ],
-  "extraPackages": [
-    "web",
-    "tabby-web-demo"
   ],
   "docs": [
     [".", "tabby-core"],

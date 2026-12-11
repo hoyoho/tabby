@@ -5,12 +5,12 @@ import semverGt from 'semver/functions/gt'
 
 import { Component, HostBinding, Input } from '@angular/core'
 import { ConfigService, PlatformService, PluginInfo, TranslateService } from 'tabby-core'
-import { ElectronHostWindow, ElectronService } from 'tabby-electron'
+import { ElectronService } from 'tabby-electron'
 import { PluginManagerService } from '../services/pluginManager.service'
 
 enum BusyState { Installing = 'Installing', Uninstalling = 'Uninstalling' }
 
-const FORCE_ENABLE = ['tabby-core', 'tabby-settings', 'tabby-electron', 'tabby-web', 'tabby-plugin-manager']
+const FORCE_ENABLE = ['tabby-core', 'tabby-settings', 'tabby-electron', 'tabby-plugin-manager']
 
 _('Search plugins')
 _('Add local plugin')
@@ -43,7 +43,6 @@ export class PluginsSettingsTabComponent {
         private platform: PlatformService,
         private translate: TranslateService,
         private electron: ElectronService,
-        private hostWindow: ElectronHostWindow,
         public pluginManager: PluginManagerService,
     ) {
     }
@@ -88,15 +87,15 @@ export class PluginsSettingsTabComponent {
     }
 
     async addLocalPlugin (): Promise<void> {
-        const dirNames = this.electron.dialog.showOpenDialogSync(this.hostWindow.getWindow(), {
+        const result = await this.electron.dialog.showOpenDialog({
             title: this.translate.instant('Select plugin folder'),
             properties: ['openDirectory', 'showHiddenFiles'],
         })
-        if (!dirNames?.length) {
+        if (result.canceled || !result.filePaths.length) {
             return
         }
         try {
-            const plugin = this.pluginManager.addLocalPlugin(dirNames[0])
+            const plugin = this.pluginManager.addLocalPlugin(result.filePaths[0])
             this.erroredPlugin = ''
             this.errorMessage = ''
             console.info('Added local plugin', plugin.name)

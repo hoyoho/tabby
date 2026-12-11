@@ -124,23 +124,26 @@ class PTYConnection extends HostedConnection {
     protected readonly protocol = 'pty'
 
     private pid = 0
+    private pidSettled = false
     private pidWaiters: ((pid: number) => void)[] = []
     private cleaned = false
 
-    constructor (id: string, app: Application, public host: PTYHost) {
-        super(id, app)
+    constructor (id: string, app: Application, public host: PTYHost, initialAttacher?: number) {
+        super(id, app, initialAttacher)
     }
 
     /** Resolves once the host has reported the pid (0 if it never will). */
     waitForPID (): Promise<number> {
-        if (this.pid) {
+        if (this.pidSettled) {
             return Promise.resolve(this.pid)
         }
         return new Promise(resolve => this.pidWaiters.push(resolve))
     }
 
     setPID (pid: number): void {
-        this.settlePID(pid)
+        if (pid > 0 || !this.pidSettled) {
+            this.settlePID(pid)
+        }
     }
 
     resize (columns: number, rows: number): void {
@@ -161,10 +164,13 @@ class PTYConnection extends HostedConnection {
 
     /** A node-pty event from the host; exit/close finalise the connection. */
     onHostEvent (event: string, args: any[]): void {
-        this.broadcast(event, ...args)
+        this.emit(event, ...args)
         if ((event === 'exit' || event === 'close') && !this.cleaned) {
             this.cleaned = true
             this.cancelGrace()
+            if (!this.pidSettled) {
+                this.settlePID(0)
+            }
             this.notifyClosed()
         }
     }
@@ -174,8 +180,8 @@ class PTYConnection extends HostedConnection {
         this.closed = true
         this.cancelGrace()
         this.settlePID(0)
-        this.broadcast('exit', { exitCode: -1 })
-        this.broadcast('close')
+        this.emit('exit', { exitCode: -1 })
+        this.emit('close')
         if (!this.cleaned) {
             this.cleaned = true
             this.notifyClosed()
@@ -184,6 +190,7 @@ class PTYConnection extends HostedConnection {
 
     private settlePID (pid: number): void {
         this.pid = pid
+        this.pidSettled = true
         const waiters = this.pidWaiters
         this.pidWaiters = []
         for (const resolve of waiters) {
@@ -216,14 +223,13 @@ export class PTYManager {
             const id = uuidv4().toString()
             event.returnValue = id
             const host = this.assignHost()
-            const conn = new PTYConnection(id, app, host)
+            const conn = new PTYConnection(id, app, host, event.sender.id)
             conn.bindCleanup(() => {
                 // eslint-disable-next-line @typescript-eslint/no-dynamic-delete
                 delete this.connections[id]
                 host.release()
                 this.maybeReap(host)
             })
-            conn.attachers.add(event.sender.id)
             this.connections[id] = conn
             host.acquire()
             host.send({ t: 'spawn', id, args: options })

@@ -116,6 +116,19 @@ export class AppService {
     private recoveryStateChangedHint = new Subject<{ accurateWorkingDirectory: boolean }>()
 
     private completionObservers = new Map<BaseTabComponent, CompletionObserver>()
+    private nativeTransfersMenuSuppressors = new Set<string>()
+
+    get isNativeTransfersMenuSuppressed (): boolean {
+        return this.nativeTransfersMenuSuppressors.size > 0
+    }
+
+    setNativeTransfersMenuSuppressed (ownerId: string, suppressed: boolean): void {
+        if (suppressed) {
+            this.nativeTransfersMenuSuppressors.add(ownerId)
+        } else {
+            this.nativeTransfersMenuSuppressors.delete(ownerId)
+        }
+    }
 
     get activeTabChange$ (): Observable<BaseTabComponent|null> { return this.activeTabChange }
     get tabOpened$ (): Observable<BaseTabComponent> { return this.tabOpened }

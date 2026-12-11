@@ -5,7 +5,7 @@ let release = null
 try {
     release = require('electron').app.getVersion()
 } catch {
-    release = require('@electron/remote').app.getVersion()
+    release = require('electron').ipcRenderer.sendSync('app:get-version')
 }
 
 if (!process.env.TABBY_DEV) {

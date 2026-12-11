@@ -41,8 +41,7 @@ builder({
         extraMetadata: {
             version: vars.version,
         },
-        publish: process.env.KEYGEN_TOKEN ? [
-            vars.keygenConfig,
+        publish: process.env.GITHUB_TOKEN ? [
             {
                 provider: 'github',
                 channel: `latest-${process.env.ARCH}`,
@@ -82,7 +81,7 @@ builder({
         },
     },
 
-    publish: (process.env.KEYGEN_TOKEN && isTag) ? 'always' : 'never',
+    publish: (process.env.GITHUB_TOKEN && isTag) ? 'always' : 'never',
 }).catch(e => {
     console.error(e)
     process.exit(1)

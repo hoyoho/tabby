@@ -64,7 +64,7 @@ async function bootstrap (bootstrapData: BootstrapData, allPlugins: PluginInfo[]
 ipcRenderer.once('start', async (_$event, bootstrapData: BootstrapData) => {
     console.log('Window bootstrap data:', bootstrapData)
 
-    initModuleLookup(bootstrapData.userPluginsPath)
+    initModuleLookup(bootstrapData.userPluginsPath, bootstrapData.appPath)
 
     const plugins = await findPlugins()
     bootstrapData.installedPlugins = plugins

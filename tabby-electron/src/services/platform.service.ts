@@ -7,7 +7,6 @@ import { execFile } from 'mz/child_process'
 import { Injectable, NgZone } from '@angular/core'
 import { PlatformService, ClipboardContent, Platform, MenuItemOptions, MessageBoxOptions, MessageBoxResult, DirectoryUpload, FileUpload, FileDownload, DirectoryDownload, FileUploadOptions, ProxyTestResult, wrapPromise, TranslateService, FileTransfer, PlatformTheme } from 'tabby-core'
 import { ElectronService } from '../services/electron.service'
-import { ElectronHostWindow } from './hostWindow.service'
 import { ShellIntegrationService } from './shellIntegration.service'
 import { ElectronHostAppService } from './hostApp.service'
 import { configPath } from '../../../app/lib/config'
@@ -40,7 +39,6 @@ export class ElectronPlatformService extends PlatformService {
 
     constructor (
         private hostApp: ElectronHostAppService,
-        private hostWindow: ElectronHostWindow,
         private electron: ElectronService,
         private zone: NgZone,
         private shellIntegration: ShellIntegrationService,
@@ -53,7 +51,7 @@ export class ElectronPlatformService extends PlatformService {
             this.zone.run(() => this.displayMetricsChanged.next())
         })
 
-        electron.nativeTheme.on('updated', () => {
+        electron.nativeTheme.updated$.subscribe(() => {
             this.zone.run(() => this.themeChanged.next(this.getTheme()))
         })
     }
@@ -74,11 +72,11 @@ export class ElectronPlatformService extends PlatformService {
     }
 
     readClipboard (): string {
-        return require('@electron/remote').clipboard.readText()
+        return this.electron.ipcRenderer.sendSync('app:clipboard-read')
     }
 
     setClipboard (content: ClipboardContent): void {
-        require('@electron/remote').clipboard.write(content)
+        this.electron.ipcRenderer.send('app:clipboard-write', content)
     }
 
     async installPlugin (name: string, version: string): Promise<void> {
@@ -167,7 +165,6 @@ export class ElectronPlatformService extends PlatformService {
     private async confirmAndOpenExternal (url: string): Promise<void> {
         const scheme = this.getExternalScheme(url)
         const result = await this.electron.dialog.showMessageBox(
-            this.hostWindow.getWindow(),
             {
                 type: 'warning',
                 message: this.translate.instant(`Open this app-specific "${scheme}" URI?`),
@@ -219,7 +216,7 @@ export class ElectronPlatformService extends PlatformService {
     }
 
     popupContextMenu (menu: MenuItemOptions[], _event?: MouseEvent): void {
-        this.electron.Menu.buildFromTemplate(menu.map(item => this.rewrapMenuItemOptions(item))).popup({})
+        this.electron.popupContextMenu(menu.map(item => this.rewrapMenuItemOptions(item)))
     }
 
     rewrapMenuItemOptions (menu: MenuItemOptions): MenuItemOptions {
@@ -235,7 +232,7 @@ export class ElectronPlatformService extends PlatformService {
     }
 
     async showMessageBox (options: MessageBoxOptions): Promise<MessageBoxResult> {
-        return this.electron.dialog.showMessageBox(this.hostWindow.getWindow(), options)
+        return this.electron.dialog.showMessageBox(options)
     }
 
     quit (): void {
@@ -252,7 +249,6 @@ export class ElectronPlatformService extends PlatformService {
 
         if (!paths) {
             const result = await this.electron.dialog.showOpenDialog(
-                this.hostWindow.getWindow(),
                 {
                     buttonLabel: this.translate.instant('Select'),
                     properties,
@@ -277,7 +273,6 @@ export class ElectronPlatformService extends PlatformService {
 
         if (!paths) {
             const result = await this.electron.dialog.showOpenDialog(
-                this.hostWindow.getWindow(),
                 {
                     buttonLabel: this.translate.instant('Select'),
                     properties,
@@ -297,7 +292,6 @@ export class ElectronPlatformService extends PlatformService {
     async startDownload (name: string, mode: number, size: number, filePath?: string): Promise<FileDownload|null> {
         if (!filePath) {
             const result = await this.electron.dialog.showSaveDialog(
-                this.hostWindow.getWindow(),
                 {
                     defaultPath: name,
                 },
@@ -344,7 +338,6 @@ export class ElectronPlatformService extends PlatformService {
 
     async pickDirectory (title?: string, buttonLabel?: string): Promise<string | null> {
         const result = await this.electron.dialog.showOpenDialog(
-            this.hostWindow.getWindow(),
             {
                 title,
                 buttonLabel,
@@ -359,7 +352,6 @@ export class ElectronPlatformService extends PlatformService {
 
     async pickImage (): Promise<string | null> {
         const result = await this.electron.dialog.showOpenDialog(
-            this.hostWindow.getWindow(),
             {
                 title: this.translate.instant('Select background image'),
                 buttonLabel: this.translate.instant('Select'),

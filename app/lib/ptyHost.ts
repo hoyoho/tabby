@@ -3,6 +3,7 @@ import { Subject, debounceTime } from 'rxjs'
 import { UTF8Splitter } from '../../tabby-core/src/utfSplitter'
 import { PTYHostCommand, PTYHostEvent } from './ptyProtocol'
 import { DataQueue } from './dataQueue'
+import { observePTYPid, PTYPidReporter } from './ptyPid'
 
 /**
  * Runs node-pty inside an Electron `utilityProcess` so a native ConPTY
@@ -64,25 +65,35 @@ class PTYDataQueue {
 class HostedPTY {
     private pty: nodePTY.IPty
     private outputQueue: PTYDataQueue
+    private pidReporter: PTYPidReporter
     exited = false
     private killing = false
 
     constructor (private id: string, ...args: any[]) {
         this.pty = (nodePTY as any).spawn(...args)
+        this.pidReporter = observePTYPid(this.pty as any, pid => {
+            send({ t: 'spawned', id: this.id, pid })
+        })
+
         for (const key of ['close', 'exit']) {
-            (this.pty as any).on(key, (...eventArgs: any[]) => this.emitEvent(key, ...eventArgs))
+            (this.pty as any).on(key, (...eventArgs: any[]) => {
+                this.pidReporter.finalize()
+                this.emitEvent(key, ...eventArgs)
+            })
         }
 
         this.outputQueue = new PTYDataQueue(this.pty, data => {
             setImmediate(() => this.emitEvent('data', data))
         })
 
-        this.pty.onData(data => this.outputQueue.push(Buffer.from(data)))
+        this.pty.onData(data => {
+            this.pidReporter.tryReport()
+            this.outputQueue.push(Buffer.from(data))
+        })
         this.pty.onExit(() => {
+            this.pidReporter.finalize()
             this.exited = true
         })
-
-        send({ t: 'spawned', id: this.id, pid: this.pty.pid })
     }
 
     resize (columns: number, rows: number): void {

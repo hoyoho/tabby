@@ -1,7 +1,7 @@
-import { GetRecoveryTokenOptions } from './baseTab.component'
-import { SessionTab } from '../api/session'
-import { RecoveryToken } from '../api/tabRecovery'
-import { TabRecoveryService } from '../services/tabRecovery.service'
+import type { GetRecoveryTokenOptions } from './baseTab.component'
+import type { SessionTab } from '../api/session'
+import type { RecoveryToken } from '../api/tabRecovery'
+import type { TabRecoveryService } from '../services/tabRecovery.service'
 
 export type SplitOrientation = 'v' | 'h'
 export type SplitDirection = 'r' | 't' | 'b' | 'l'
@@ -70,7 +70,7 @@ export function findParentContainer (root: SplitContainer, target: SessionTab | 
             const r = findParentContainer(child, target)
             if (r) { return r }
         } else {
-            if (target instanceof SessionTab && child.tabs.includes(target)) { return root }
+            if (!(target instanceof Pane) && !(target instanceof SplitContainer) && child.tabs.includes(target)) { return root }
         }
     }
     return null

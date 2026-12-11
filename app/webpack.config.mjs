@@ -71,7 +71,6 @@ export default () => ({
         ],
     },
     externals: {
-        '@electron/remote': 'commonjs @electron/remote',
         child_process: 'commonjs child_process',
         electron: 'commonjs electron',
         fs: 'commonjs fs',

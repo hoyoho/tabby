@@ -81,8 +81,7 @@ tabby
 ├─ tabby-local                       # Plugin that provides local shells and profiles
 ├─ tabby-plugin-manager              # Plugin that installs other plugins
 ├─ tabby-settings                    # Plugin that provides the settings tab
-├─ tabby-terminal                    # Plugin that provides terminal tabs
-└─ tabby-web                         # Plugin that provides web-specific functions
+└─ tabby-terminal                    # Plugin that provides terminal tabs
 ```
 
 # Plugin layout
