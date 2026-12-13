@@ -95,7 +95,7 @@ export class TerminalTabComponent extends BaseTerminalTabComponent<LocalProfile>
         return {
             type: 'app:local-tab',
             profile,
-            savedState: options?.includeState && this.frontend?.saveState(),
+            savedState: options?.includeState && this.frontend?.saveState({ includeAlternate: options.includeTerminalModes }),
             // Live-session transfers only (see connectableTerminalTab).
             terminalModes: options?.includeTerminalModes && this.frontend?.getTerminalModeSnapshot(),
         }

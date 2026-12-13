@@ -315,6 +315,9 @@ export class BaseTerminalTabComponent<P extends BaseTerminalProfile> extends Ses
                         const shellArgs: string[] = tabProfile.options?.args ?? []
                         if (this.hostApp.platform === Platform.Windows && (shellType === 'powershell' || shellArgs.some(arg => arg.includes('clink')))) {
                             // Windows PowerShell and cmd(Clink): send Ctrl+L to the PTY (natively clears)
+                            if (this.frontend instanceof XTermFrontend) {
+                                this.frontend.disarmClearSuppression()
+                            }
                             this.sendInput('\x0c')
                         } else {
                             // Windows cmd(stock) and macOS/Linux: clear the xterm buffer only
@@ -529,7 +532,8 @@ export class BaseTerminalTabComponent<P extends BaseTerminalProfile> extends Ses
                 // writes over a laggy link and tear its diff baseline. Nudge
                 // only when the alt screen is blank (legacy snapshot path) and
                 // the app must repaint from scratch.
-                const altRestored = !!(this.savedState
+                const altRestored = !!(this.terminalModes.altScreen
+                    && this.savedState
                     && typeof this.savedState === 'object'
                     && this.savedState.alternate)
                 if (!altRestored) {
@@ -734,6 +738,9 @@ export class BaseTerminalTabComponent<P extends BaseTerminalProfile> extends Ses
 
         if (this.config.store.terminal.bracketedPaste && this.frontend?.supportsBracketedPaste()) {
             data = `\x1b[200~${data}\x1b[201~`
+        }
+        if (this.frontend instanceof XTermFrontend) {
+            this.frontend.disarmClearSuppression()
         }
         this.sendInput(data)
     }

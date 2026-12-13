@@ -2,7 +2,7 @@ import deepEqual from 'deep-equal'
 import { filter, fromEvent, takeUntil } from 'rxjs'
 import { Injector } from '@angular/core'
 import { ConfigService, getCSSFontFamily, getWindows10Build, HostAppService, HotkeysService, isWindowsBuild, Platform, PlatformService, TerminalColorScheme, ThemesService, WIN_BUILD_BUNDLED_CONPTY_SUPPORTED, WIN_BUILD_CONPTY_REFLOW_SUPPORTED } from 'tabby-core'
-import { Frontend, SearchOptions, SearchState, TerminalModeSnapshot } from './frontend'
+import { Frontend, SaveStateOptions, SearchOptions, SearchState, TerminalModeSnapshot } from './frontend'
 import { Terminal, ITheme } from '@xterm/xterm'
 import { FitAddon } from '@xterm/addon-fit'
 import { LigaturesAddon } from '@xterm/addon-ligatures'
@@ -23,6 +23,11 @@ import './xterm.css'
 // How many times to recreate the WebGL renderer after a lost GPU context
 // before giving up and letting xterm fall back to its DOM renderer.
 const MAX_WEBGL_RECOVERY_ATTEMPTS = 3
+
+// Upper bound on how long we wait for ConPTY's startup full-screen clear after
+// restoring scrollback on a fresh Windows local session. Beyond this window (or
+// as soon as the user interacts), any clear sequence is user-initiated.
+const CLEAR_SUPPRESSION_TIMEOUT_MS = 3000
 
 // Fcitx5 applies Chinese punctuation during the browser's default text-input
 // processing. If xterm handles these keys on keydown, it calls preventDefault()
@@ -158,6 +163,9 @@ export class XTermFrontend extends Frontend {
         })
         this.xterm.onData(data => {
             this.input.next(Buffer.from(data, 'utf-8'))
+        })
+        this.xterm.onKey(() => {
+            this.disarmClearSuppression()
         })
         this.xterm.onResize(({ cols, rows }) => {
             this.resize.next({ rows, columns: cols })
@@ -629,6 +637,7 @@ export class XTermFrontend extends Frontend {
             return
         }
         this.disposed = true
+        this.disarmClearSuppression()
         if (this.element) {
             this.detach(this.element)
         }
@@ -758,7 +767,7 @@ export class XTermFrontend extends Frontend {
         if (this.suppressNextClearSequence) {
             if (/\x1b\[2J|\x1b\[3J/.test(data)) {
                 data = data.replace(/\x1b\[(?:2|3)J/g, '').replace(/\x1b\[H/g, '').replace(/^(?:\r?\n)+/, '')
-                this.suppressNextClearSequence = false
+                this.disarmClearSuppression()
             }
         }
         // Capture pinned state before the async write yields to the event loop.
@@ -785,6 +794,7 @@ export class XTermFrontend extends Frontend {
     }
 
     clear (): void {
+        this.disarmClearSuppression()
         this.xterm.clear()
         this.updateScrollbarVisibility()
     }
@@ -1000,23 +1010,37 @@ export class XTermFrontend extends Frontend {
     }
 
     /**
-     * Serialize both buffers (primary with scrollback + alternate screen when
-     * active). Modes are NOT part of the serialized stream; they travel in the
+     * Serialize the primary buffer (with scrollback) and, when requested for a
+     * live-session transfer, the active alternate screen buffer. Modes are NOT
+     * part of the serialized stream; they travel in the
      * [[TerminalModeSnapshot]] produced by [[getTerminalModeSnapshot]].
      */
-    saveState (): any {
+    saveState (options?: SaveStateOptions): any {
         const serializeOptions = {
             excludeModes: true,
             // Honor the user's configured scrollback so drag transfers and
             // recovery snapshots carry the full visible history.
             scrollback: this.configService.store.terminal.scrollbackLines,
         }
+        let alternate: string | null = null
+        if (options?.includeAlternate && this.isAlternateScreenActive()) {
+            // SerializeAddon only exposes the alternate buffer appended after
+            // the normal buffer (`...\x1b[?1049h\x1b[H<alt>`). Use scrollback: 0
+            // and slice past the switch marker so we don't duplicate primary
+            // scrollback inside `alternate`.
+            const withAlt = this.serializeAddon.serialize({
+                excludeModes: true,
+                scrollback: 0,
+                excludeAltBuffer: false,
+            })
+            const altMarker = '\x1b[?1049h'
+            const altIndex = withAlt.lastIndexOf(altMarker)
+            alternate = altIndex !== -1 ? withAlt.slice(altIndex + altMarker.length) : withAlt
+        }
         return {
             v: 2,
             primary: this.serializeAddon.serialize({ ...serializeOptions, excludeAltBuffer: true }),
-            alternate: this.isAlternateScreenActive()
-                ? this.serializeAddon.serialize({ ...serializeOptions, excludeAltBuffer: false })
-                : null,
+            alternate,
         }
     }
 
@@ -1062,21 +1086,42 @@ export class XTermFrontend extends Frontend {
     }
 
     private suppressNextClearSequence = false
+    private clearSuppressionTimer?: ReturnType<typeof setTimeout>
 
     /**
-     * Arm right after restoring scrollback state: swallows the initial
-     * full-screen clear that ConPTY emits when a Windows session starts,
-     * which would otherwise wipe the freshly restored history.
+     * Arm right after restoring scrollback state on a fresh Windows local
+     * session: swallows the initial full-screen clear that ConPTY emits when a
+     * Windows session starts, which would otherwise wipe the freshly restored
+     * history. Automatically disarms on first user input or after a short
+     * startup timeout so a real `clear` command is never swallowed.
      */
     armClearSuppression (): void {
+        this.disarmClearSuppression()
         this.suppressNextClearSequence = true
+        this.clearSuppressionTimer = setTimeout(() => {
+            this.disarmClearSuppression()
+        }, CLEAR_SUPPRESSION_TIMEOUT_MS)
+    }
+
+    disarmClearSuppression (): void {
+        this.suppressNextClearSequence = false
+        if (this.clearSuppressionTimer !== undefined) {
+            clearTimeout(this.clearSuppressionTimer)
+            this.clearSuppressionTimer = undefined
+        }
     }
 
     restoreState (state: any, modes?: TerminalModeSnapshot | null): void {
         let altScreenEntered = false
         if (state && typeof state === 'object' && 'primary' in state) {
             this.xterm.write(state.primary)
-            if (state.alternate) {
+            // Only re-enter the alternate screen on a live-session transfer
+            // where `modes` confirms the running TUI still owns the alt
+            // buffer. Persisted recovery snapshots face a fresh shell on the
+            // primary buffer; entering alt without a live TUI would strand the
+            // shell in the alternate screen (no scrollback, mouse wheel
+            // translated into Up/Down arrow history navigation).
+            if (state.alternate && modes?.altScreen) {
                 // 1049 = save cursor + switch to the alternate screen + clear
                 // it. Entering alt is content-coupled (the alt content must be
                 // written AFTER the switch), so it is owned here, never in

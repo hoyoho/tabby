@@ -125,7 +125,7 @@ export abstract class ConnectableTerminalTabComponent<P extends ConnectableTermi
             // `getProfiles()`) blows up on them. Round-trip through JSON to
             // persist pure data only.
             profile: JSON.parse(JSON.stringify(this.profile)),
-            savedState: options?.includeState && this.frontend?.saveState(),
+            savedState: options?.includeState && this.frontend?.saveState({ includeAlternate: options.includeTerminalModes }),
             // Only requested on live-session transfers (workspace drag); stale
             // modes must never leak into fresh sessions after a restart.
             terminalModes: options?.includeTerminalModes && this.frontend?.getTerminalModeSnapshot(),

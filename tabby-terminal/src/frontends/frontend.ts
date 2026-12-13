@@ -14,6 +14,16 @@ export interface SearchState {
     resultCount: number
 }
 
+export interface SaveStateOptions {
+    /**
+     * Include the alternate screen buffer when active. Only meaningful for
+     * live-session transfers (workspace/pane drag) where the TUI owning the
+     * alternate screen stays alive; persisted snapshots face fresh shells and
+     * must not capture or re-enter the alternate screen.
+     */
+    includeAlternate?: boolean
+}
+
 /**
  * JSON-safe snapshot of every terminal-global DEC/ANSI mode a TUI application
  * may have enabled (alt screen, mouse tracking, bracketed paste, kitty-era
@@ -108,7 +118,7 @@ export abstract class Frontend {
     abstract findPrevious (term: string, searchOptions?: SearchOptions): SearchState
     abstract cancelSearch (): void
 
-    abstract saveState (): any
+    abstract saveState (options?: SaveStateOptions): any
     abstract restoreState (state: any, modes?: TerminalModeSnapshot | null): void
 
     /**
