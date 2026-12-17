@@ -4,6 +4,7 @@ import { v4 as uuidv4 } from 'uuid'
 import { Application } from './app'
 import { HostedConnection, registerHostedConnectionEndpoints, dropWindowClaims, destroyAllConnections } from './hostedConnection'
 import { PTYHostCommand, PTYHostEvent } from './ptyProtocol'
+import { runConsoleListProbe } from './consoleListBridge'
 
 /** Watchdog cadence: probe the host, and how long to wait for its answer. */
 const PING_INTERVAL_MS = 2000
@@ -20,6 +21,7 @@ const PONG_TIMEOUT_MS = 5000
  */
 class PTYHost {
     activeCount = 0
+    pendingConsoleQueries = 0
 
     private process: UtilityProcess
     private ready = false
@@ -265,8 +267,12 @@ export class PTYManager {
     }
 
     /** @hidden host callback: route one event to its connection. */
-    onHostMessage (_host: PTYHost, message: PTYHostEvent): void {
+    onHostMessage (host: PTYHost, message: PTYHostEvent): void {
         if (message.t === 'pong') {
+            return
+        }
+        if (message.t === 'console-process-list') {
+            this.queryConsoleProcessList(host, message.reqId, message.agentPath, message.pid)
             return
         }
         const conn = this.connections[message.id]
@@ -321,8 +327,33 @@ export class PTYManager {
 
     private maybeReap (host: PTYHost): void {
         // Per-session hosts are never reused: drop them as soon as they idle.
-        if (this.mode === 'per-session' && host.activeCount === 0) {
+        if (this.mode === 'per-session' && host.activeCount === 0 && host.pendingConsoleQueries === 0) {
             host.terminate()
+        }
+    }
+
+    /**
+     * Runs node-pty's Windows `conpty_console_list` native probe in a short-lived
+     * `utilityProcess` instead of `child_process.fork` from `ptyHost`:
+     * `runAsNode: false` breaks `child_process.fork`, and keeping `FreeConsole`
+     * out of `ptyHost` avoids disturbing other sessions in `shared` mode.
+     */
+    private async queryConsoleProcessList (host: PTYHost, reqId: number, agentPath: string, pid: number): Promise<void> {
+        if (process.platform !== 'win32' || !(pid > 0) || !agentPath) {
+            host.send({ t: 'console-process-list-result', reqId, pids: [] })
+            return
+        }
+
+        host.pendingConsoleQueries++
+        const pids = await runConsoleListProbe(pid, () => utilityProcess.fork(
+            path.join(__dirname, 'consoleListAgent.js'),
+            [agentPath, String(pid)],
+            { serviceName: 'tabby-console-list' },
+        ))
+        host.pendingConsoleQueries--
+        host.send({ t: 'console-process-list-result', reqId, pids })
+        if (this.mode === 'per-session' && host.activeCount === 0 && host.pendingConsoleQueries === 0) {
+            setTimeout(() => this.maybeReap(host), 100)
         }
     }
 

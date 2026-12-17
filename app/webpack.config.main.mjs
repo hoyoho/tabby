@@ -12,6 +12,8 @@ const config = {
         // node-pty lives here (see lib/ptyHost.ts): an Electron utilityProcess
         // so a native ConPTY teardown crash cannot take the app down.
         ptyHost: path.resolve(__dirname, 'lib/ptyHost.ts'),
+        // Short-lived helper for node-pty's Windows console process list probe.
+        consoleListAgent: path.resolve(__dirname, 'lib/consoleListAgent.ts'),
     },
     mode: process.env.TABBY_DEV ? 'development' : 'production',
     context: __dirname,

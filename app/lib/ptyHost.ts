@@ -4,6 +4,7 @@ import { UTF8Splitter } from '../../tabby-core/src/utfSplitter'
 import { PTYHostCommand, PTYHostEvent } from './ptyProtocol'
 import { DataQueue } from './dataQueue'
 import { observePTYPid, PTYPidReporter } from './ptyPid'
+import { installConsoleListForkIntercept } from './consoleListBridge'
 
 /**
  * Runs node-pty inside an Electron `utilityProcess` so a native ConPTY
@@ -16,6 +17,18 @@ const port = process.parentPort
 
 function send (message: PTYHostEvent): void {
     port.postMessage(message)
+}
+
+const pendingConsoleLists = new Map<number, (pids: number[]) => void>()
+let nextConsoleListReqId = 1
+
+if (process.platform === 'win32') {
+    // eslint-disable-next-line @typescript-eslint/no-var-requires
+    installConsoleListForkIntercept(require('child_process'), (agentPath, pid, onResult) => {
+        const reqId = nextConsoleListReqId++
+        pendingConsoleLists.set(reqId, onResult)
+        send({ t: 'console-process-list', reqId, agentPath, pid })
+    })
 }
 
 class PTYDataQueue {
@@ -178,6 +191,14 @@ port.on('message', (event: { data: PTYHostCommand }) => {
         case 'kill':
             ptys.get(command.id)?.kill(command.signal)
             break
+        case 'console-process-list-result': {
+            const callback = pendingConsoleLists.get(command.reqId)
+            if (callback) {
+                pendingConsoleLists.delete(command.reqId)
+                callback(command.pids)
+            }
+            break
+        }
         case 'ping':
             // Liveness probe: answer on the same event loop the PTYs run on, so
             // a blocked/hung host stops answering and the main process watchdog

@@ -16,6 +16,8 @@ export type PTYHostCommand =
     | { t: 'resize', id: string, cols: number, rows: number }
     | { t: 'ack', id: string, length: number }
     | { t: 'kill', id: string, signal?: string }
+    /** Answer to a `console-process-list` query from the host. */
+    | { t: 'console-process-list-result', reqId: number, pids: number[] }
     /** Watchdog liveness probe; the host answers with `pong`. */
     | { t: 'ping' }
 
@@ -27,5 +29,7 @@ export type PTYHostEvent =
     | { t: 'event', id: string, event: string, args: any[] }
     /** Spawn failed. */
     | { t: 'error', id: string, message: string }
+    /** Windows-only: ask the main process to run node-pty's conpty_console_list probe in a short-lived utilityProcess (since `runAsNode: false` breaks `child_process.fork`). */
+    | { t: 'console-process-list', reqId: number, agentPath: string, pid: number }
     /** Watchdog liveness answer. */
     | { t: 'pong' }

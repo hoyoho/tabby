@@ -51,6 +51,7 @@ export class Session extends BaseSession {
     private guessedCWD: string|null = null
     private initialCWD: string|null = null
     private isWSL = false
+    private exitWaiter: (() => void)|null = null
     private config: ConfigService
     private hostApp: HostAppService
     private bootstrapData: BootstrapData
@@ -196,24 +197,33 @@ export class Session extends BaseSession {
             }
         })
 
-        this.pty.subscribe('exit', () => {
-            if (this.pauseAfterExit) {
+        this.pauseAfterExit = options.pauseAfterExit
+        const onClosed = (): void => {
+            if (this.ptyClosed) {
                 return
-            } else if (this.open) {
-                this.destroy()
             }
-        })
-
-        this.pty.subscribe('close', () => {
             this.ptyClosed = true
+            this.exitWaiter?.()
+            if (this.destroying) {
+                return
+            }
             if (this.pauseAfterExit) {
                 this.emitOutput(Buffer.from('\r\nPress any key to close\r\n'))
             } else if (this.open) {
                 this.destroy()
             }
-        })
+        }
 
-        this.pauseAfterExit = options.pauseAfterExit
+        // Windows node-pty reports socket closure as 'exit' and may never send
+        // 'close'. On POSIX the PTY can still be draining after the child exits.
+        this.pty.subscribe('exit', () => {
+            if (this.hostApp.platform === Platform.Windows) {
+                onClosed()
+            } else if (!this.pauseAfterExit && this.open) {
+                this.destroy()
+            }
+        })
+        this.pty.subscribe('close', onClosed)
 
         this.destroyed$.subscribe(() => this.pty!.unsubscribeAll())
     }
@@ -254,10 +264,18 @@ export class Session extends BaseSession {
         }
         // ConPTY hosts are fragile when torn down with an active child. Give the
         // shell a graceful exit to finish first so outer shells (WSL/Git Bash,
-        // plain cmd with clink, etc.) don't crash the renderer/main on close —
-        // which looked like a second app instance being started.
-        if (this.hostApp.platform === Platform.Windows && this.open && !this.ptyClosed) {
-            const pty = this.pty
+        // plain cmd with clink, etc.) close cleanly before falling back to a
+        // forced kill.
+        const pty = this.pty
+        if (this.hostApp.platform === Platform.Windows && pty && this.open && !this.ptyClosed) {
+            const exited = new Promise<void>(resolve => {
+                const timer = setTimeout(() => this.exitWaiter?.(), 2000)
+                this.exitWaiter = () => {
+                    this.exitWaiter = null
+                    clearTimeout(timer)
+                    resolve()
+                }
+            })
             try {
                 // Ctrl+C first: a foreground process (sleep, vim, a server)
                 // never reads the shell's stdin, so a bare `exit` just sits in
@@ -266,31 +284,18 @@ export class Session extends BaseSession {
                 // that can crash the process. Interrupting the foreground job
                 // lets the shell actually reach `exit`, so ConPTY closes with
                 // no live child and the forced kill is skipped.
-                pty?.write(Buffer.from('\x03'))
-                pty?.write(Buffer.from('\r\nexit\r\n'))
+                pty.write(Buffer.from('\x03'))
+                if (this.exitWaiter) {
+                    pty.write(Buffer.from('\r\nexit\r\n'))
+                }
             } catch { /* ignore */ }
-            if (pty) {
-                await new Promise<void>(resolve => {
-                    let settled = false
-                    const timer = setTimeout(() => {
-                        settled = true
-                        resolve()
-                    }, 2000)
-                    const finish = (): void => {
-                        if (!settled) {
-                            settled = true
-                            clearTimeout(timer)
-                            resolve()
-                        }
-                    }
-                    pty.subscribe('exit', finish)
-                    pty.subscribe('close', finish)
-                })
-            }
+            await exited
         }
+        // BaseSession invokes gracefullyKillProcess(), including the Windows
+        // fallback when the shell did not exit within the grace period.
         await super.destroy()
         try {
-            if (this.pty && !this.ptyClosed) {
+            if (this.hostApp.platform !== Platform.Windows && this.pty && !this.ptyClosed) {
                 this.pty.kill()
             }
         } catch { /* ignore */ }
@@ -302,6 +307,9 @@ export class Session extends BaseSession {
     }
 
     async gracefullyKillProcess (): Promise<void> {
+        if (!this.pty || this.ptyClosed) {
+            return
+        }
         if (this.hostApp.platform === Platform.Windows) {
             this.kill()
         } else {
