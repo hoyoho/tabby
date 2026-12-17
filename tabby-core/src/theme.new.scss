@@ -229,9 +229,12 @@ select.form-control {
 //
 // Keyed off the `vibrancy` class ThemesService puts on <body>: menus, dialogs
 // and toasts all attach to <body>, so an app-root selector cannot reach them.
+// Plugins can opt into the same contract via `--frost-tint` and `--frost-backdrop`.
 body.vibrancy {
     --frost-blur: 16px;
-    --frost-tint: color-mix(in srgb, var(--theme-bg-more-solid, var(--theme-bg-more)) 80%, transparent);
+    --frost-opacity: 80%;
+    --frost-backdrop: blur(var(--frost-blur));
+    --frost-tint: color-mix(in srgb, var(--theme-bg-more-solid, var(--theme-bg-more)) var(--frost-opacity), transparent);
 
     // Native select popups need their own opaque, contrasting option colors.
     select option,
@@ -246,7 +249,7 @@ body.vibrancy {
     .tooltip-inner,
     .toast,
     search-panel {
-        backdrop-filter: blur(var(--frost-blur));
+        backdrop-filter: var(--frost-backdrop, blur(var(--frost-blur)));
     }
 
     // Each surface reads its own library variable, so everything else about it
@@ -275,16 +278,16 @@ body.vibrancy {
         background-color: var(--frost-tint);
     }
     .toast-success {
-        background-color: color-mix(in srgb, rgb(var(--bs-success-rgb)) 80%, transparent);
+        background-color: color-mix(in srgb, rgb(var(--bs-success-rgb)) var(--frost-opacity), transparent);
     }
     .toast-error {
-        background-color: color-mix(in srgb, rgb(var(--bs-danger-rgb)) 80%, transparent);
+        background-color: color-mix(in srgb, rgb(var(--bs-danger-rgb)) var(--frost-opacity), transparent);
     }
     .toast-info {
-        background-color: color-mix(in srgb, rgb(var(--bs-info-rgb)) 80%, transparent);
+        background-color: color-mix(in srgb, rgb(var(--bs-info-rgb)) var(--frost-opacity), transparent);
     }
     .toast-warning {
-        background-color: color-mix(in srgb, rgb(var(--bs-warning-rgb)) 80%, transparent);
+        background-color: color-mix(in srgb, rgb(var(--bs-warning-rgb)) var(--frost-opacity), transparent);
     }
 }
 

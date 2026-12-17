@@ -46,7 +46,7 @@ $tabs-height: 38px;
         // unpainted the dragged tab would render beneath later siblings and
         // its text would bleed through over the neighbours it passes.
         z-index: 30;
-        background: var(--theme-bg-more-2, var(--body-bg));
+        background: var(--theme-bg-more-solid, var(--theme-bg-more-2, var(--body-bg)));
         color: var(--theme-fg);
         border-radius: 8px;
         box-shadow: 0 4px 14px rgba(0, 0, 0, 0.35);
