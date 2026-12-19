@@ -21,6 +21,7 @@ export class RecoveryProvider extends TabRecoveryProvider<SSHTabComponent> {
                 terminalModes: recoveryToken.terminalModes,
                 restoreConnectionId: recoveryToken.sshConnectionId ?? null,
                 restoreChannelId: recoveryToken.shellChannelId ?? null,
+                pendingOutput: recoveryToken.pendingOutput,
             },
         }
     }

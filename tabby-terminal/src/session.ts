@@ -85,6 +85,20 @@ export abstract class BaseSession {
         this.middleware.feedFromSession(data)
     }
 
+    /** Output received by a hidden tab can move again before the first render. */
+    snapshotInitialDataBuffer (): Buffer {
+        return Buffer.concat([
+            ...this.initialDataBufferTruncated ? [Buffer.from('\x1b[0m[... earlier output dropped ...]\r\n')] : [],
+            ...this.initialDataBuffer,
+        ])
+    }
+
+    /** The previous session already passed these bytes through its middleware. */
+    protected restoreInitialDataBuffer (data: Buffer): void {
+        this.initialDataBuffer.unshift(data)
+        this.initialDataBufferLength += data.length
+    }
+
     releaseInitialDataBuffer (): void {
         if (this.initialDataBufferReleased) {
             return
@@ -93,10 +107,7 @@ export abstract class BaseSession {
         if (this.initialDataBufferTruncated) {
             this.logger.warn(`Output buffered before the terminal was shown exceeded ${MAX_INITIAL_DATA_BUFFER} bytes; older output was dropped`)
         }
-        const data = Buffer.concat([
-            ...this.initialDataBufferTruncated ? [Buffer.from('\x1b[0m[... earlier output dropped ...]\r\n')] : [],
-            ...this.initialDataBuffer,
-        ])
+        const data = this.snapshotInitialDataBuffer()
         this.initialDataBuffer = []
         this.initialDataBufferLength = 0
         this.output.next(data.toString())

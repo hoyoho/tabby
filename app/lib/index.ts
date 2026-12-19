@@ -74,7 +74,7 @@ ipcMain.on('app:new-window', async (_event, payload) => {
 })
 
 // Cross-window drag & drop coordination (Chrome-style tab moving).
-setupNativeDrag(application)
+setupNativeDrag()
 
 process.on('uncaughtException', err => {
     application.broadcast('uncaughtException', err)

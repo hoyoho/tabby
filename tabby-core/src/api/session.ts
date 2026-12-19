@@ -10,6 +10,12 @@ import { BaseTabComponent } from '../components/baseTab.component'
  */
 // eslint-disable-next-line @typescript-eslint/no-extraneous-class
 export abstract class SessionTab extends BaseTabComponent {
+    /** Changes when a new connection replaces the one in a transfer snapshot. */
+    get transferIdentity (): object { return this }
+
+    /** Claim any live session before the source is released. False aborts the move. */
+    attachForTransfer (): boolean { return true }
+
     /**
      * Broadcast (focus-all) mode support: called for every session of a
      * workspace while its foreground sessions share keyboard input. `true`

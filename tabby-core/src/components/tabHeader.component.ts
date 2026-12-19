@@ -13,7 +13,7 @@ import { PlatformService } from '../api/platform'
 import { ActionSurface } from '../api/action'
 import { actionsToMenuItems } from '../api/adapters'
 import { ActionRegistry } from '../services/action.service'
-import { TABBY_WORKSPACE_DRAG_MIME, createDragImageClone, removeDragImageClones, generateDragId } from './workspace.dragDrop'
+import { TABBY_WORKSPACE_DRAG_MIME, createDragImageClone, generateDragId } from './workspace.dragDrop'
 
 /** @hidden */
 @Component({
@@ -217,9 +217,9 @@ export class TabHeaderComponent extends BaseComponent {
      * recovery token travels out-of-band to the main process, and the drag
      * image IS the real tab header (a clone with the tab's own style, icon
      * and text, handed to setDragImage), rendered by the compositor on every
-     * platform. The clone is the only visual: the original header hides for
-     * the drag (:host(.ws-dragging)) and comes back on a rejected drop; an
-     * accepted cross-window drop destroys it on commit instead. Dropping onto
+     * platform. Keep the original header rendered until the move commits:
+     * hiding the native drag source can interrupt the Chromium gesture
+     * and leave no dragend to restore its visibility. Dropping onto
      * another window's tab bar inserts it there; dropping nowhere detaches
      * the workspace into a new window at the release point.
      */
@@ -231,6 +231,8 @@ export class TabHeaderComponent extends BaseComponent {
         const dragId = generateDragId()
         dt.setData(TABBY_WORKSPACE_DRAG_MIME, JSON.stringify({ dragId }))
         dt.effectAllowed = 'move'
+        // Clear any previous interrupted gesture before building this ghost.
+        void this.app.beginWorkspaceNativeDrag(tab, dragId)
         // The drag image must be a DOM-attached element — a detached canvas is
         // not rendered as the drag icon on Wayland/Chromium. We park the card
         // off-viewport (not <0 opacity, which would make the snapshot blank),
@@ -247,27 +249,11 @@ export class TabHeaderComponent extends BaseComponent {
         } catch {
             // setDragImage is best-effort; without an image the drag still works.
         }
-        // The floating ghost replaces the in-place header for the drag.
-        // Hiding the source synchronously inside dragstart aborts the whole
-        // native drag (Chromium re-checks the source's visibility when the
-        // dragstart task unwinds) — defer by a tick, once the drag session is
-        // established.
-        const sourceHeader = event.currentTarget as HTMLElement
-        window.setTimeout(() => sourceHeader.classList.add('ws-dragging'), 0)
-        this.app.beginWorkspaceNativeDrag(tab, dragId)
     }
 
     /** @hidden works when the drag was accepted elsewhere / settled locally */
     @HostListener('dragend', ['$event']) onWorkspaceDragEnd (event: DragEvent): void {
         if (!(this.tab instanceof WorkspaceComponent)) { return }
-        removeDragImageClones()
-        // Rejected/cancelled drag: nothing accepted the ghost — bring the
-        // header back. An accepted drop ('move') keeps it hidden for now: a
-        // same-window drop already re-ordered it (endWorkspaceNativeDrag
-        // re-shows), a cross-window drop destroys this copy on commit.
-        if (event.dataTransfer?.dropEffect !== 'move') {
-            (event.currentTarget as HTMLElement).classList.remove('ws-dragging')
-        }
         this.app.endWorkspaceNativeDrag(this.tab, event.dataTransfer?.dropEffect)
     }
 

@@ -84,9 +84,16 @@ export class SerialTabComponent extends ConnectableTerminalTabComponent<SerialPr
     }
 
     override async getRecoveryToken (options?: GetRecoveryTokenOptions): Promise<any> {
+        const token = await super.getRecoveryToken(options)
+        if (options?.includeState && !this.frontendIsReady) {
+            token.savedState = this.savedState
+            if (options.includeTerminalModes) {
+                token.terminalModes = this.terminalModes
+            }
+        }
         return {
-            ...await super.getRecoveryToken(options),
-            portId: options?.includeState ? this.session?.getID() ?? null : null,
+            ...token,
+            portId: options?.includeState ? this.session?.getID() ?? this.restorePortId ?? null : null,
         }
     }
 

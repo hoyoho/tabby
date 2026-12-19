@@ -104,15 +104,18 @@ export class SSHSession {
      * Returns false if the connection is gone — caller falls back to a fresh
      * connect.
      */
-    async attach (connectionId: string): Promise<boolean> {
+    attach (connectionId: string, channelId?: string): boolean {
         const snapshot: {
             open: boolean
             authUsername: string|null
             usedPrivateKey: boolean
             forwardedPorts: any[]
-        }|null = ipcRenderer.sendSync('ssh:attach', connectionId)
+        }|null = ipcRenderer.sendSync('ssh:attach', connectionId, channelId)
         if (!snapshot) {
             return false
+        }
+        if (this.connId === connectionId) {
+            return true
         }
         this.connId = connectionId
         this.wire()

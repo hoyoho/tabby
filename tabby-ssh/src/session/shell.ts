@@ -142,7 +142,7 @@ export class SSHShellSession extends BaseSession {
         this.middleware.push(new InputProcessor(profile.options.input))
     }
 
-    async start (options?: { restoreFromChannelId?: string|null }): Promise<void> {
+    private retainConnection (): { ssh: SSHSession, connId: string } {
         if (!this.ssh) {
             throw new Error('SSH session not set')
         }
@@ -156,36 +156,38 @@ export class SSHShellSession extends BaseSession {
         ssh.willDestroy$.subscribe(() => {
             this.destroy()
         })
+        return { ssh, connId }
+    }
 
-        let chId: string|null = null
-        if (options?.restoreFromChannelId) {
-            const ok: boolean = await ipcRenderer.invoke('ssh:ch-attach', connId, options.restoreFromChannelId)
-            if (ok) {
-                chId = options.restoreFromChannelId
-            }
+    /** The main process validated this channel during SSHSession.attach. */
+    attachTransferredChannel (channelId: string, pendingOutput?: string): void {
+        const { connId } = this.retainConnection()
+        if (pendingOutput) {
+            this.restoreInitialDataBuffer(Buffer.from(pendingOutput))
         }
+        this.wireChannel(connId, channelId)
+    }
 
-        if (!chId) {
-            this.logger.debug('Opening shell')
-            try {
-                chId = await ssh.openShellChannel({ x11: this.profile.options.x11 })
-            } catch (err) {
-                if (err.toString().includes('Unable to request X11')) {
-                    this.emitServiceMessage('    Make sure `xauth` is installed on the remote side')
-                }
-                throw new Error(`Remote rejected opening a shell channel: ${err}`)
+    async start (): Promise<void> {
+        const { ssh, connId } = this.retainConnection()
+        this.logger.debug('Opening shell')
+        const chId = await ssh.openShellChannel({ x11: this.profile.options.x11 }).catch(err => {
+            if (err.toString().includes('Unable to request X11')) {
+                this.emitServiceMessage('    Make sure `xauth` is installed on the remote side')
             }
-        }
+            throw new Error(`Remote rejected opening a shell channel: ${err}`)
+        })
 
+        this.wireChannel(connId, chId)
+        this.loginScriptProcessor?.executeUnconditionalScripts()
+    }
+
+    private wireChannel (connId: string, chId: string): void {
         const shell = this.shell = new SSHShellChannelProxy(connId, chId)
         shell.wire()
 
         this.open = true
         this.logger.debug('Shell open')
-
-        if (!options?.restoreFromChannelId) {
-            this.loginScriptProcessor?.executeUnconditionalScripts()
-        }
 
         shell.data$.subscribe(data => {
             shell.ackData(data.length)

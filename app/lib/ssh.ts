@@ -1260,9 +1260,11 @@ export class SSHConnectionManager {
             void conn.connect()
         })
 
-        ipcMain.on('ssh:attach', (event, id) => {
+        ipcMain.on('ssh:attach', (event, id, channelId?: string) => {
             const conn = this.connections[id]
-            if (!conn || conn.closed) {
+            // Claim a live transfer atomically. A stale channel must not leave
+            // a window holding a connection that it never started using.
+            if (!conn || conn.closed || channelId && (!conn.open || !conn.channelExists(channelId))) {
                 event.returnValue = null
                 return
             }
@@ -1299,14 +1301,13 @@ export class SSHConnectionManager {
             // windows (e.g. after a cross-window drag, the destination window's
             // duplicate facade shares the same connection as the source window's
             // remaining tabs). Killing it unconditionally tears the connection
-            // down underneath every other window. Only when the LAST attacher
-            // releases do we destroy it immediately (a transferred window that
-            // cancelled but never re-attached dies on its grace timer instead).
+            // down underneath every other window. A jump host also stays alive
+            // while a transferred connection still depends on its transport.
             conn.attachers.delete(event.sender.id)
             if (conn.owner === event.sender.id) {
                 conn.handoffOwner([...conn.attachers].pop() ?? null)
             }
-            if (conn.attachers.size === 0) {
+            if (conn.attachers.size === 0 && !conn.dependents.size) {
                 conn.destroy()
             } else {
                 conn.cancelGrace()
@@ -1406,11 +1407,6 @@ export class SSHConnectionManager {
 
         ipcMain.handle('ssh:sftp-handle-close', (_event, connId, sftpId, handleId) => {
             return this.connections[connId]?.sftpHandleClose(sftpId, handleId)
-        })
-
-        ipcMain.handle('ssh:ch-attach', (_event, connId, chId) => {
-            const conn = this.connections[connId]
-            return !!conn && !conn.closed && conn.channelExists(chId)
         })
     }
 

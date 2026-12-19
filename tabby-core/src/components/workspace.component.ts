@@ -305,6 +305,9 @@ export class WorkspaceComponent extends TopLevelTab implements AfterViewInit, On
      */
     get initialized$ (): Observable<void> { return this.initialized }
 
+    /** Whether a recovery token is still attaching children to this workspace. */
+    get isRestoring (): boolean { return !!this._recoveredState && !this.initialized.isStopped }
+
     /** @hidden */
     constructor (
         private hotkeys: HotkeysService,
@@ -501,7 +504,17 @@ export class WorkspaceComponent extends TopLevelTab implements AfterViewInit, On
     /** @hidden */
     async ngAfterViewInit (): Promise<void> {
         if (this._recoveredState) {
-            await this.recoverContainer(this.root, this._recoveredState)
+            try {
+                await this.recoverContainer(this.root, this._recoveredState)
+            } catch (err) {
+                if (!this._recoveredState.liveTransfer) { throw err }
+                this.initialized.error(err)
+                return
+            }
+            // Session components now own the restored state, including any
+            // buffered output. Don't retain a second copy of the whole tree.
+            this._recoveredState = null
+            if (this.isDestroyed) { return }
             this.updateTitle()
             this.layout()
             setTimeout(() => {
@@ -1356,32 +1369,45 @@ export class WorkspaceComponent extends TopLevelTab implements AfterViewInit, On
         params.inputs.customTitle = payload.tabCustomTitle ?? ''
         params.inputs.disableDynamicTitle = payload.disableDynamicTitle ?? false
         params.inputs.icon = payload.tabIcon ?? null
-        const session = this.tabsService.create(params as NewTabParameters<any>)
-        this.app.selectTab(this)
-
-        // This workspace may be brand-new (an empty-window cross-window drop):
-        // its #vc ViewChild / host element only exist after the first render,
-        // but paneHit needs them to hit-test the panes — call it before
-        // ngAfterViewInit and it throws on the null viewContainer, aborting the
-        // whole drop and leaving a dangling empty workspace.
-        // eslint-disable-next-line @typescript-eslint/no-unnecessary-condition
-        if (!this.viewContainer) {
-            await this.initialized$.toPromise()
-            if (this.isDestroyed) {
-                return false
-            }
+        const session = this.tabsService.create(params as NewTabParameters<SessionTab>)
+        if (!session.attachForTransfer()) {
+            session.destroy()
+            return false
         }
+        let placed = false
+        try {
+            this.app.selectTab(this)
 
-        // Same placement routing as the in-window gesture: header / body centre
-        // merge into the HOVERED pane as a tab (one shown, the rest hidden);
-        // body edges split. Nowhere valid → merge into the focused pane.
-        const hit = this.paneHit(x, y)
-        if (hit && hit.side !== 'all') {
-            await this.addTabAt(session, hit.pane.tabs[0] ?? null, hit.side)
-        } else if (hit) {
-            await this.addSessionAt(session, { pane: hit.pane, side: 'all' })
-        } else {
-            await this.addTabToPane(session)
+            // This workspace may be brand-new (an empty-window cross-window drop):
+            // its #vc ViewChild / host element only exist after the first render,
+            // but paneHit needs them to hit-test the panes — call it before
+            // ngAfterViewInit and it throws on the null viewContainer, aborting the
+            // whole drop and leaving a dangling empty workspace.
+            // eslint-disable-next-line @typescript-eslint/no-unnecessary-condition
+            if (!this.viewContainer) {
+                await this.initialized$.toPromise()
+                if (this.isDestroyed) {
+                    return false
+                }
+            }
+
+            // Same placement routing as the in-window gesture: header / body centre
+            // merge into the HOVERED pane as a tab (one shown, the rest hidden);
+            // body edges split. Nowhere valid → merge into the focused pane.
+            const hit = this.paneHit(x, y)
+            if (hit && hit.side !== 'all') {
+                await this.addTabAt(session, hit.pane.tabs[0] ?? null, hit.side)
+            } else if (hit) {
+                await this.addSessionAt(session, { pane: hit.pane, side: 'all' })
+            } else {
+                await this.addTabToPane(session)
+            }
+            placed = true
+        } finally {
+            if (!placed) {
+                this.keepSessionAlive(session, true)
+                session.destroy()
+            }
         }
         // VSCode parity: a cross-window drop RAISES the receiving window —
         // otherwise a drop that fell through an overlaying app silently lands
@@ -1643,7 +1669,18 @@ export class WorkspaceComponent extends TopLevelTab implements AfterViewInit, On
 
     /** @hidden */
     async getRecoveryToken (options?: GetRecoveryTokenOptions): Promise<any> {
+        if (options?.includeTerminalModes && this.isRestoring) {
+            // A second drag may start while the first restore is still adding
+            // children. Never publish a partial (or empty) workspace tree.
+            await this.initialized$.toPromise()
+            if (this.isDestroyed) {
+                return null
+            }
+        }
         const token = await this.root.serialize(this.tabRecovery, options)
+        if (options?.includeTerminalModes) {
+            token.liveTransfer = true
+        }
         // Persist the workspace-owned colour so an empty or later-recreated
         // workspace keeps its colour across restarts.
         token.color = this.color ?? undefined
@@ -1953,23 +1990,31 @@ export class WorkspaceComponent extends TopLevelTab implements AfterViewInit, On
             if (!childState) { continue }
             if (childState.type === 'app:split-tab') {
                 const child = new SplitContainer()
-                await this.recoverContainer(child, childState)
                 children.push(child)
+                await this.recoverContainer(child, childState)
+                if (this.isDestroyed) { return }
             } else if (childState.type === 'app:split-tab-pane') {
                 const pane = new Pane()
+                // Keep partially restored children reachable for rollback.
+                children.push(pane)
                 for (const tabState of childState.tabs ?? []) {
                     const recovered = await this.tabRecovery.recoverTab(tabState)
-                    if (recovered) {
-                        // Recovery only ever recreates session tabs.
-                        const tab = this.tabsService.create(recovered) as SessionTab
-                        tab.pinned = false
-                        pane.tabs.push(tab)
-                        tab.parent = this
-                        await this.attachTabView(tab)
+                    if (this.isDestroyed) { return }
+                    if (!recovered) {
+                        if (this._recoveredState.liveTransfer) {
+                            throw new Error('Missing session recovery provider')
+                        }
+                        continue
+                    }
+                    const tab = this.tabsService.create(recovered) as SessionTab
+                    tab.pinned = false
+                    pane.tabs.push(tab)
+                    await this.attachTabView(tab)
+                    if (this._recoveredState.liveTransfer && !tab.attachForTransfer()) {
+                        throw new Error('Could not reattach a transferred session')
                     }
                 }
                 pane.activeTab = pane.tabs[Math.min(Math.max(0, childState.active ?? 0), pane.tabs.length - 1)] ?? null
-                children.push(pane)
             }
         }
         while (root.ratios.length < root.children.length) {

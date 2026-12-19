@@ -58,6 +58,9 @@ export class ElectronHostAppService extends HostAppService {
         electron.ipcRenderer.on('window:native-drag-committed', (_$event, dragId) => this.zone.run(() => {
             this.nativeDragCommitted.next(String(dragId))
         }))
+        electron.ipcRenderer.on('window:workspace-transfer-request', (_$event, dragId) => this.zone.run(() => {
+            this.workspaceTransferRequested.next(dragId)
+        }))
 
         if (isWindowsBuild(WIN_BUILD_FLUENT_BG_SUPPORTED)) {
             electron.ipcRenderer.send('window-set-disable-vibrancy-while-dragging', true)
@@ -86,6 +89,14 @@ export class ElectronHostAppService extends HostAppService {
 
     nativeDragAccepted (dragId: string): void {
         this.electron.ipcRenderer.send('app:native-drag-accepted', dragId)
+    }
+
+    requestWorkspaceTransfer (dragId: string): Promise<boolean> {
+        return this.electron.ipcRenderer.invoke('app:workspace-transfer-request', dragId)
+    }
+
+    confirmWorkspaceTransfer (dragId: string): boolean {
+        return this.electron.ipcRenderer.sendSync('app:workspace-transfer-confirm', dragId)
     }
 
     getCursorScreenPoint (): { x: number, y: number }|null {

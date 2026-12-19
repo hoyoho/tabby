@@ -23,6 +23,16 @@ export abstract class HostAppService {
     protected logger: Logger
 
     protected nativeDragCommitted = new Subject<string>()
+    protected workspaceTransferRequested = new Subject<string>()
+
+    /** The destination has restored every session. The source still owns the workspace. */
+    get workspaceTransferRequested$ (): Observable<string> { return this.workspaceTransferRequested }
+
+    /** Destination: wait for the source to validate its snapshot and release ownership. */
+    abstract requestWorkspaceTransfer (dragId: string): Promise<boolean>
+
+    /** Source: commit only while the receiving window is still waiting. */
+    abstract confirmWorkspaceTransfer (dragId: string): boolean
 
     /**
      * Fired in the source window of a native (HTML5/system DnD) session drag

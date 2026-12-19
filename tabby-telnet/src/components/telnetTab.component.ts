@@ -67,9 +67,16 @@ export class TelnetTabComponent extends ConnectableTerminalTabComponent<TelnetPr
     }
 
     override async getRecoveryToken (options?: GetRecoveryTokenOptions): Promise<any> {
+        const token = await super.getRecoveryToken(options)
+        if (options?.includeState && !this.frontendIsReady) {
+            token.savedState = this.savedState
+            if (options.includeTerminalModes) {
+                token.terminalModes = this.terminalModes
+            }
+        }
         return {
-            ...await super.getRecoveryToken(options),
-            socketId: options?.includeState ? this.session?.getID() ?? null : null,
+            ...token,
+            socketId: options?.includeState ? this.session?.getID() ?? this.restoreSocketId ?? null : null,
         }
     }
 

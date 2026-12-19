@@ -84,6 +84,15 @@ export class Session extends BaseSession {
         if (options.restoreFromPTYID) {
             pty = await this.ptyInterface.restore(options.restoreFromPTYID)
             options.restoreFromPTYID = null
+            if (this.destroying) {
+                if (pty) {
+                    if (!this.keepPTYAlive) {
+                        pty.kill()
+                    }
+                    pty.unsubscribeAll()
+                }
+                return
+            }
         }
 
         if (!pty) {
@@ -168,6 +177,11 @@ export class Session extends BaseSession {
             }
 
             pty = await this.ptyInterface.spawn(options.command, [...wslCdArgs, ...options.args], ptyOptions)
+            if (this.destroying) {
+                pty.kill()
+                pty.unsubscribeAll()
+                return
+            }
 
             this.guessedCWD = cwd ?? null
         }

@@ -1,28 +1,10 @@
 import assert from 'node:assert/strict'
 import { EventEmitter } from 'node:events'
-import { readFileSync } from 'node:fs'
-import { createRequire } from 'node:module'
 import { test } from 'node:test'
-import { compileFunction } from 'node:vm'
 import { Subject } from 'rxjs'
-import ts from 'typescript'
+import { loadModule } from './loadModule.mjs'
 
-// Exercise the real Session and BaseSession teardown without loading the
-// Angular plugin bundles or a native PTY in the Node test runner.
-function loadSessionModule (file, dependencies) {
-    const url = new URL(file, import.meta.url)
-    const require = createRequire(url)
-    const { outputText } = ts.transpileModule(readFileSync(url, 'utf8'), {
-        compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 },
-    })
-    const exports = {}
-    compileFunction(outputText, ['exports', 'require'], { filename: url.href })(
-        exports, id => dependencies[id] ?? require(id),
-    )
-    return exports
-}
-
-const terminal = loadSessionModule('../tabby-terminal/src/session.ts', {
+const terminal = loadModule('../tabby-terminal/src/session.ts', {
     './middleware/loginScriptProcessing': {},
     './middleware/oscProcessing': {
         OSCProcessor: class {
@@ -39,7 +21,7 @@ const terminal = loadSessionModule('../tabby-terminal/src/session.ts', {
         },
     },
 })
-const { Session } = loadSessionModule('../tabby-local/src/session.ts', {
+const { Session } = loadModule('../tabby-local/src/session.ts', {
     'tabby-terminal': terminal,
     'tabby-core': { Platform: { Windows: 'win32' }, HostAppService: 'host', LogService: 'log' },
     '@angular/core': { NgZone: 'zone' },
@@ -127,4 +109,31 @@ test('a window transfer detaches without interrupting the running shell', async 
     assert.equal(pty.listenerCount('exit'), 0)
     assert.equal(pty.write.mock.callCount(), 0)
     assert.equal(pty.kill.mock.callCount(), 0)
+})
+
+test('destroying a session while restore is awaiting detaches or kills immediately', async t => {
+    for (const keepPTYAlive of [true, false]) {
+        const pty = new EventEmitter()
+        pty.subscribe = pty.on
+        pty.unsubscribeAll = t.mock.fn(() => pty.removeAllListeners())
+        pty.kill = t.mock.fn()
+        let finishRestore
+        const services = {
+            host: { platform: 'win32' },
+            log: { create: () => ({ info () {} }) },
+            zone: { runOutsideAngular () {} },
+            pty: { restore: () => new Promise(resolve => { finishRestore = resolve }) },
+        }
+        const session = new Session({ get: token => services[token] })
+        const starting = session.start({ restoreFromPTYID: 'pending' })
+        session.keepPTYAlive = keepPTYAlive
+        await session.destroy()
+        finishRestore(pty)
+        await starting
+        assert.equal(pty.unsubscribeAll.mock.callCount(), 1)
+        assert.equal(pty.kill.mock.callCount(), keepPTYAlive ? 0 : 1)
+        assert.equal(pty.listenerCount('data'), 0)
+        assert.equal(pty.listenerCount('exit'), 0)
+        assert.equal(pty.listenerCount('close'), 0)
+    }
 })

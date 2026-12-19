@@ -1,6 +1,6 @@
 import { Injectable, Inject } from '@angular/core'
 import { NgbModal } from '@ng-bootstrap/ng-bootstrap'
-import { Observable, Subject, AsyncSubject, Subscription, takeUntil, debounceTime } from 'rxjs'
+import { Observable, Subject, AsyncSubject, Subscription, takeUntil, debounceTime, firstValueFrom, from, timeout } from 'rxjs'
 
 import { BaseTabComponent } from '../components/baseTab.component'
 import { WorkspaceComponent } from '../components/workspace.component'
@@ -15,7 +15,23 @@ import { HostAppService } from '../api/hostApp'
 import { ConfigService } from './config.service'
 import { TabRecoveryService } from './tabRecovery.service'
 import { TabsService, NewTabParameters } from './tabs.service'
-import { TABBY_DRAG_MIME, TABBY_WORKSPACE_DRAG_MIME, NativeDragPayload, WorkspaceDragPayload, isWorkspaceDraggedOver, setupWorkspaceDraggedOverTracking, dragLeftDocument } from '../components/workspace.dragDrop'
+import { TABBY_DRAG_MIME, TABBY_WORKSPACE_DRAG_MIME, NativeDragPayload, WorkspaceDragPayload, isWorkspaceDraggedOver, setupWorkspaceDraggedOverTracking, dragLeftDocument, generateDragId, removeDragImageClones } from '../components/workspace.dragDrop'
+
+const WORKSPACE_TRANSFER_TIMEOUT = 15000
+
+interface WorkspaceSnapshot {
+    tab: WorkspaceComponent
+    at: number
+    sessions: object[]|null
+    token: Promise<{ token: RecoveryToken, sessions: object[] }|null>
+}
+
+interface WorkspaceTransfer extends WorkspaceSnapshot {
+    dragId: string
+    subscriptions: Subscription
+    gesture?: Subscription
+    acceptTimer?: ReturnType<typeof setTimeout>
+}
 
 class CompletionObserver {
     get done$ (): Observable<void> { return this.done }
@@ -72,7 +88,7 @@ export class AppService {
      * Source side of a native workspace-tab drag (this window has the tab
      * being dragged). Non-null only while a drag is pending resolution.
      */
-    private workspaceNativeDrag: { dragId: string, tab: WorkspaceComponent, committedSub: Subscription, settled: boolean, acceptTimer: number|null }|null = null
+    private workspaceNativeDrag: WorkspaceTransfer|null = null
     /**
      * A workspace's live-transfer token, serialized eagerly the moment the user
      * signals drag intent (mousedown on the tab header) instead of inside the
@@ -80,11 +96,7 @@ export class AppService {
      * buffer), and the renderer is saturated by `dragover` events for the whole
      * gesture — starting it here keeps it off that starved critical path.
      */
-    private preparedWorkspaceTransfer: {
-        tab: WorkspaceComponent
-        at: number
-        promise: Promise<RecoveryToken|null>
-    }|null = null
+    private preparedWorkspaceTransfer: WorkspaceSnapshot|null = null
 
     // dragIds of native drags this window started, kept briefly. A very late
     // `drop` of our own drag (missed earlier, or re-dispatched after the
@@ -185,6 +197,13 @@ export class AppService {
         // A workspace dragged out of another window arrives as a recovery
         // token; rebuild it here (any window can receive one).
         this.hostApp.openRecoveryToken$.subscribe(async token => {
+            if (token.type === 'app:workspace-transfer') {
+                const received = await this.receiveWorkspace(token.dragId, null)
+                if (!received && !this.tabs.length) {
+                    this.hostWindow.close()
+                }
+                return
+            }
             const params = await this.tabRecovery.recoverTab(token)
             if (params) {
                 this.openNewTabRaw(params as any)
@@ -770,176 +789,163 @@ export class AppService {
      * consumes the prepared promise; a plain click simply discards it.
      */
     prepareWorkspaceTransfer (tab: WorkspaceComponent): void {
-        const at = Date.now()
-        const promise = this.tabRecovery
-            .getFullRecoveryToken(tab, { includeState: true, includeTerminalModes: true })
-            .catch(err => {
-                console.error('[app] workspace transfer preparation failed:', err)
-                return null
-            })
-        this.preparedWorkspaceTransfer = { tab, at, promise }
+        this.preparedWorkspaceTransfer = this.snapshotWorkspace(tab)
     }
 
-    /**
-     * @returns the live-transfer token for `tab`, preferring the one prepared at
-     * drag intent (a fresh one, so terminal output hasn't moved on much) and
-     * falling back to serializing on the spot.
-     */
-    private async serializeWorkspaceForTransfer (tab: WorkspaceComponent): Promise<RecoveryToken|null> {
-        const prepared = this.preparedWorkspaceTransfer
-        this.preparedWorkspaceTransfer = null
-        if (prepared && prepared.tab === tab && Date.now() - prepared.at < 10000) {
-            const token = await prepared.promise
-            if (token) {
-                return token
+    private snapshotWorkspace (tab: WorkspaceComponent): WorkspaceSnapshot {
+        const initialSessions = tab.isRestoring ? null : tab.getAllTabs().map(t => t.transferIdentity)
+        const token = (async () => {
+            let sessions = initialSessions
+            if (!sessions) {
+                await firstValueFrom(tab.initialized$)
+                if (!this.tabs.includes(tab)) {
+                    return null
+                }
+                sessions = tab.getAllTabs().map(t => t.transferIdentity)
             }
+            const serialized = await this.tabRecovery.getFullRecoveryToken(tab, { includeState: true, includeTerminalModes: true })
+            return serialized ? { token: serialized, sessions } : null
+        })().catch(err => {
+            console.error('[app] workspace transfer preparation failed:', err)
+            return null
+        })
+        return {
+            tab,
+            at: Date.now(),
+            sessions: initialSessions,
+            token,
         }
-        return this.tabRecovery.getFullRecoveryToken(tab, { includeState: true, includeTerminalModes: true })
     }
 
-    /**
-     * Source side of a native workspace-tab drag: set an active-drag origin for
-     * this window and register the drag id. The (async) recovery token is
-     * serialized and pushed out-of-band once ready, so the target window can
-     * rebuild the workspace even though the DataTransfer only carries the id.
-     */
-    async beginWorkspaceNativeDrag (tab: WorkspaceComponent, dragId: string): Promise<void> {
-        // Neutralize the title-bar app-region:drag areas for the gesture, or
-        // Chromium would swallow dragover/drop over them and report the drag as
-        // having left the window (see app/src/global.scss .ws-workspace-drag).
-        document.body.classList.add('ws-workspace-drag')
-        // The sessions must survive our copy being torn down mid-gesture (a
-        // cross-window restore re-attaches them by PTY id from the token).
-        tab.keepAllSessionsAlive(true)
+    private snapshotMatches ({ tab, sessions }: WorkspaceSnapshot): boolean {
+        if (!sessions || !this.tabs.includes(tab)) {
+            return false
+        }
+        const current = tab.getAllTabs()
+        return current.length === sessions.length &&
+            current.every((t, i) => t.transferIdentity === sessions[i])
+    }
+
+    /** Both a native drag and Move to New Window use the same ownership check. */
+    private startWorkspaceTransfer (snapshot: WorkspaceSnapshot, dragId: string): WorkspaceTransfer {
+        if (this.workspaceNativeDrag) {
+            this.settleWorkspaceDrag(this.workspaceNativeDrag)
+        }
+        const drag = { ...snapshot, dragId, subscriptions: new Subscription() }
+        this.workspaceNativeDrag = drag
         this.hostApp.nativeDragStart(dragId, null)
         this.registerOwnDrag(dragId)
-        if (this.workspaceNativeDrag?.committedSub) {
-            this.workspaceNativeDrag.committedSub.unsubscribe()
-        }
-        const committedSub = this.hostApp.nativeDragCommitted$.subscribe(committedId => {
-            const drag = this.workspaceNativeDrag
-            if (!drag || drag.dragId !== committedId || drag.settled) {
-                return
+        drag.subscriptions.add(drag.tab.destroyed$.subscribe(() => this.settleWorkspaceDrag(drag)))
+        drag.subscriptions.add(this.hostApp.workspaceTransferRequested$.subscribe(id => {
+            if (id === dragId) {
+                this.settleWorkspaceDrag(drag, true)
             }
-            drag.settled = true
-            drag.committedSub.unsubscribe()
-            if (drag.acceptTimer) {
-                window.clearTimeout(drag.acceptTimer)
-            }
-            this.workspaceNativeDrag = null
-            this.hostApp.nativeDragEnd(drag.dragId)
-            // Another window rebuilt our workspace from the token: drop this
-            // copy. The sessions carry keepPTYAlive and are re-attached there.
-            drag.tab.destroy()
-            this.maybeCloseWindowWhenEmpty()
-        })
-        this.workspaceNativeDrag = { dragId, tab, committedSub, settled: false, acceptTimer: null }
+        }))
+        return drag
+    }
+
+    private async publishWorkspace (drag: WorkspaceTransfer): Promise<boolean> {
         try {
-            const token = await this.serializeWorkspaceForTransfer(tab)
-            if (token) {
-                this.hostApp.nativeDragStateUpdate(dragId, JSON.parse(JSON.stringify(token)))
+            const result = await drag.token
+            if (this.workspaceNativeDrag !== drag) { return false }
+            if (result) {
+                drag.sessions = result.sessions
+                if (this.snapshotMatches(drag)) {
+                    this.hostApp.nativeDragStateUpdate(drag.dragId, JSON.parse(JSON.stringify(result.token)))
+                    return true
+                }
             }
         } catch (err) {
             console.error('[app] workspace drag state serialization failed:', err)
         }
+        this.settleWorkspaceDrag(drag)
+        return false
     }
 
-    /**
-     * Source side: the workspace drag ended. VSCode semantics: the decision
-     * rests ENTIRELY on whether any Tabby window was hovered at release
-     * ([[isWorkspaceDraggedOver]]) — never on the dropEffect, which a foreign
-     * drop target (another app swallowing the release, e.g. an editor
-     * accepting with dropEffect 'move') reports as a success just the same.
-     * Hovered → the destination rebuilds the workspace and acks
-     * ([[nativeDragCommitted$]] drops this copy). Not hovered → detach into
-     * a new window at the release point (desktop, foreign app, Esc cancel).
-     */
-    endWorkspaceNativeDrag (tab: WorkspaceComponent, _dropEffect: string|undefined): void {
-        document.body.classList.remove('ws-workspace-drag')
-        this.hideWsInsertionMarker()
-        const sourceHeader = document.querySelector('tab-header.ws-dragging')
-        const drag = this.workspaceNativeDrag
-        // No pending drag: the drop was already settled locally (same-window
-        // reorder in `handleWorkspaceDrop`) or committed (cross-window restore
-        // destroyed this copy). The hidden header comes back unless the tab is
-        // already gone. Never fall through to a second action.
-        if (!drag) {
-            sourceHeader?.classList.remove('ws-dragging')
-            return
-        }
-        if (drag.tab !== tab) {
-            sourceHeader?.classList.remove('ws-dragging')
-            return
-        }
-        if (isWorkspaceDraggedOver()) {
-            if (_dropEffect !== 'move') {
-                // Hovered THIS window but the drop was rejected (released over
-                // the body outside the strip): nothing is coming — settle
-                // right away instead of waiting on an ack that will never
-                // arrive. The tab stays exactly where it was.
-                this.settleWorkspaceDrag(drag)
-                document.querySelector('tab-header.ws-dragging')?.classList.remove('ws-dragging')
+    async beginWorkspaceNativeDrag (tab: WorkspaceComponent, dragId: string): Promise<void> {
+        const prepared = this.preparedWorkspaceTransfer
+        this.preparedWorkspaceTransfer = null
+        const snapshot = prepared?.tab === tab && Date.now() - prepared.at < 10000 &&
+            (prepared.sessions ? this.snapshotMatches(prepared) : !!tab.isRestoring)
+            ? prepared : this.snapshotWorkspace(tab)
+        const drag = this.startWorkspaceTransfer(snapshot, dragId)
+        // Chromium suppresses normal mouse input during native dragging. A
+        // fresh press or Escape can therefore recover an interrupted gesture
+        // even when the native dragend never arrived.
+        const cancel = (event: Event) => {
+            if (event.type === 'keydown' && (event as KeyboardEvent).key !== 'Escape') {
                 return
             }
-            // A Tabby window was under the cursor when the button went up. The
-            // destination rebuilds the workspace asynchronously and then acks;
-            // keep the commit listener AND the main-process registry entry
-            // alive until that ack arrives, otherwise a slow restore would end
-            // up with the workspace duplicated (target made its copy while the
-            // source already released everything). The header stays hidden
-            // meanwhile (commit destroys it); if the ack never arrives, bring
-            // it back.
-            drag.acceptTimer = window.setTimeout(() => {
-                document.querySelector('tab-header.ws-dragging')?.classList.remove('ws-dragging')
-                drag.settled = true
-                drag.committedSub.unsubscribe()
-                this.workspaceNativeDrag = null
-                this.hostApp.nativeDragEnd(drag.dragId)
-            }, 5000)
+            this.settleWorkspaceDrag(drag)
+        }
+        document.body.classList.add('ws-workspace-drag')
+        window.addEventListener('mousedown', cancel, true)
+        window.addEventListener('keydown', cancel, true)
+        drag.gesture = new Subscription(() => {
+            window.removeEventListener('mousedown', cancel, true)
+            window.removeEventListener('keydown', cancel, true)
+            document.body.classList.remove('ws-workspace-drag')
+            this.hideWsInsertionMarker()
+            removeDragImageClones()
+        })
+        drag.subscriptions.add(drag.gesture)
+        await this.publishWorkspace(drag)
+    }
+
+    /** A drop on another Tabby window waits for its request. A release
+     * elsewhere hands the same registration to a newly created window. */
+    endWorkspaceNativeDrag (tab: WorkspaceComponent, dropEffect: string|undefined): void {
+        const drag = this.workspaceNativeDrag
+        if (!drag || drag.tab !== tab) { return }
+        drag.gesture?.unsubscribe()
+        if (isWorkspaceDraggedOver()) {
+            if (dropEffect === 'move') {
+                this.waitForWorkspaceReceiver(drag)
+            } else {
+                this.settleWorkspaceDrag(drag)
+            }
             return
         }
-        // Released over NO Tabby window: detach into a new window at the
-        // release point (unless the user turned drag-to-open-window off —
-        // vscode `workbench.editor.dragToOpenWindow` parity). No host able to
-        // report the cursor (web build) or a vanishing tab keeps the
-        // workspace here instead.
-        this.settleWorkspaceDrag(drag)
         const point = this.hostApp.getCursorScreenPoint()
-        if (this.config.store.workspace?.dragToOpenWindow !== false && point && this.tabs.includes(drag.tab)) {
-            void this.moveWorkspaceToWindow(drag.tab, { x: point.x - 48, y: point.y - 20 })
+        if (this.config.store.workspace?.dragToOpenWindow !== false && point) {
+            this.waitForWorkspaceReceiver(drag, { x: point.x - 48, y: point.y - 20 })
         } else {
-            document.querySelector('tab-header.ws-dragging')?.classList.remove('ws-dragging')
+            this.settleWorkspaceDrag(drag)
         }
     }
 
-    /** Teardown shared by every local resolution of a source workspace drag:
-     * marks it settled, releases the main-process registration and the commit
-     * listener, and lets the sessions resume normal (non-keep-alive) teardown. */
-    private settleWorkspaceDrag (drag: { dragId: string, tab: WorkspaceComponent, committedSub: Subscription, settled: boolean, acceptTimer: number|null }): void {
-        drag.settled = true
-        drag.committedSub.unsubscribe()
-        if (drag.acceptTimer) {
-            window.clearTimeout(drag.acceptTimer)
+    private waitForWorkspaceReceiver (drag: WorkspaceTransfer, newWindow?: { x?: number, y?: number }): void {
+        drag.acceptTimer = setTimeout(() => this.settleWorkspaceDrag(drag), WORKSPACE_TRANSFER_TIMEOUT)
+        if (newWindow) {
+            this.hostApp.newWindow({
+                recoveryToken: { type: 'app:workspace-transfer', dragId: drag.dragId },
+                ...newWindow,
+            })
         }
+    }
+
+    private settleWorkspaceDrag (drag: WorkspaceTransfer, requested = false): void {
+        if (this.workspaceNativeDrag !== drag) { return }
         this.workspaceNativeDrag = null
-        this.hostApp.nativeDragEnd(drag.dragId)
-        drag.tab.keepAllSessionsAlive(false)
+        drag.subscriptions.unsubscribe()
+        clearTimeout(drag.acceptTimer)
+        // A tab may have been added, closed or reconnected while the receiver
+        // was starting. Never destroy sessions that aren't in its snapshot.
+        if (!requested || !this.snapshotMatches(drag) || !this.hostApp.confirmWorkspaceTransfer(drag.dragId)) {
+            this.hostApp.nativeDragEnd(drag.dragId)
+            return
+        }
+        drag.tab.keepAllSessionsAlive(true)
+        drag.tab.destroy()
+        this.maybeCloseWindowWhenEmpty()
     }
 
     async moveWorkspaceToWindow (tab: WorkspaceComponent, screenPoint?: { x: number, y: number }): Promise<void> {
-        const token = await this.tabRecovery.getFullRecoveryToken(tab, { includeState: true, includeTerminalModes: true })
-        if (!token) {
-            return
+        if (this.workspaceNativeDrag?.tab === tab) { return }
+        const drag = this.startWorkspaceTransfer(this.snapshotWorkspace(tab), generateDragId())
+        if (await this.publishWorkspace(drag)) {
+            this.waitForWorkspaceReceiver(drag, screenPoint ?? {})
         }
-        const transferToken = JSON.parse(JSON.stringify(token))
-        tab.keepAllSessionsAlive(true)
-        tab.destroy()
-        this.maybeCloseWindowWhenEmpty()
-        this.hostApp.newWindow({
-            recoveryToken: transferToken,
-            x: screenPoint?.x,
-            y: screenPoint?.y,
-        })
     }
 
     /**
@@ -1000,7 +1006,6 @@ export class AppService {
             if (this.workspaceNativeDrag && this.workspaceNativeDrag.dragId === payload.dragId &&
                 !this.isPointOverTabStrip(event.clientX, event.clientY)) {
                 this.settleWorkspaceDrag(this.workspaceNativeDrag)
-                document.querySelector('tab-header.ws-dragging')?.classList.remove('ws-dragging')
                 return
             }
             void this.handleWorkspaceDrop(payload, event.clientX, event.clientY)
@@ -1033,7 +1038,7 @@ export class AppService {
         if (drag && drag.dragId === payload.dragId) {
             // Returned to its own window: the workspace never left — just
             // reorder it locally and keep it here. `workspaceDropIndex` counts
-            // the dragged (collapsed) header, i.e. the index is into the array
+            // the dragged header, i.e. the index is into the array
             // WITH the tab still in place; moveTabToIndex removes first, so a
             // forward move must shed one slot or the tab lands one position
             // PAST the highlighted insertion caret.
@@ -1052,35 +1057,53 @@ export class AppService {
             this.clearDragPreview()
             return
         }
+        await this.receiveWorkspace(payload.dragId, index)
+    }
+
+    private async receiveWorkspace (dragId: string, index: number|null): Promise<boolean> {
         // Cross-window: rebuild the workspace from the out-of-band token. It is
         // normally already published — the source serializes it at drag intent,
         // before the gesture — so this retry only covers a drag that outran the
         // preparation.
-        let token = this.hostApp.nativeDragState(payload.dragId)
+        let token = this.hostApp.nativeDragState(dragId)
         if (!token) {
             for (let attempt = 0; attempt < 15 && !token; attempt++) {
                 await new Promise(r => setTimeout(r, 100))
-                token = this.hostApp.nativeDragState(payload.dragId)
+                token = this.hostApp.nativeDragState(dragId)
             }
         }
-        if (!token) {
-            return
+        if (token?.type !== 'app:split-tab') {
+            return false
         }
         try {
             const params = await this.tabRecovery.recoverTab(token)
             if (!params) {
-                return
+                return false
             }
-            const tab = this.tabsService.create(params as NewTabParameters<any>)
+            const tab = this.tabsService.create(params as NewTabParameters<WorkspaceComponent>)
             this.addTabRaw(tab, index)
-            this.selectTab(tab)
-            this.hostApp.nativeDragAccepted(payload.dragId)
+            let committed = false
+            try {
+                await firstValueFrom(tab.initialized$.pipe(timeout(WORKSPACE_TRANSFER_TIMEOUT)))
+                if (!this.tabs.includes(tab)) { return false }
+                committed = await firstValueFrom(
+                    from(this.hostApp.requestWorkspaceTransfer(dragId)).pipe(timeout(WORKSPACE_TRANSFER_TIMEOUT)),
+                )
+                if (!committed) { return false }
+            } finally {
+                if (!committed && this.tabs.includes(tab)) {
+                    tab.keepAllSessionsAlive(true)
+                    tab.destroy()
+                }
+            }
             // VSCode parity: a cross-window drop RAISES the receiving window —
             // otherwise a drop that fell through an overlaying app silently
             // lands in a window behind it and looks lost.
             this.hostWindow.bringToFront()
+            return true
         } catch (err) {
             console.error('[app] workspace drop restore failed:', err)
+            return false
         }
     }
 

@@ -32,10 +32,12 @@ export class SSHTabComponent extends ConnectableTerminalTabComponent<SSHProfile>
     /** Set when a FRESH connect failed — its auth UX was already shown, the
       * multiplex retry must not reconnect and prompt the user all over. */
     private noRetryOnFailure = false
+    private transferredSessionAttached = false
 
     /** Set by the recovery provider when re-attaching a live connection. */
     @Input() restoreConnectionId?: string|null
     @Input() restoreChannelId?: string|null
+    @Input() pendingOutput?: string
 
     /**
      * Rendered lazily into the base terminal's overlay slot: the slot is
@@ -94,24 +96,35 @@ export class SSHTabComponent extends ConnectableTerminalTabComponent<SSHProfile>
         }
     }
 
+    private restoreConnection (id: string, channelId?: string): SSHSession|null {
+        // All shells in this renderer must share a single refCount. Even if
+        // already attached, validate the specific shell in the main process.
+        const existing = this.sshCallbackBridge.findSession(id)
+        if (existing && !channelId) { return existing }
+        const ssh = existing ?? new SSHSession(this.injector, this.profile)
+        return ssh.attach(id, channelId) ? ssh : null
+    }
+
+    override attachForTransfer (): boolean {
+        // A tab that has never connected has no shell to move. It remains lazy.
+        if (!this.restoreChannelId) { return true }
+        const ssh = this.restoreConnectionId && this.restoreConnection(this.restoreConnectionId, this.restoreChannelId)
+        if (!ssh) { return false }
+        this.createShellSession(ssh).attachTransferredChannel(this.restoreChannelId, this.pendingOutput)
+        this.transferredSessionAttached = true
+        this.restoreConnectionId = null
+        this.restoreChannelId = null
+        this.pendingOutput = undefined
+        return true
+    }
+
     // eslint-disable-next-line max-statements
     async setupOneSession (injector: Injector, profile: SSHProfile, multiplex = true, restoreConnectionId?: string|null): Promise<SSHSession> {
         let session: SSHSession|null = null
         let jumpSession: SSHSession|null = null
 
-        if (restoreConnectionId) {
-            // Prefer a live transferred connection over the multiplexer. If
-            // this renderer already owns a facade for it (clone/recovery in the
-            // same window), reuse that instance: sharing one refCount is what
-            // keeps closing a single shell from killing the connection — and
-            // with it every other shell still attached to it.
-            session = this.sshCallbackBridge.findSession(restoreConnectionId)
-            if (!session) {
-                session = new SSHSession(injector, profile)
-                if (!await session.attach(restoreConnectionId)) {
-                    session = null
-                }
-            }
+        if (restoreConnectionId && multiplex && profile.options.reuseSession) {
+            session = this.restoreConnection(restoreConnectionId)
         }
 
         if (!session) {
@@ -203,26 +216,57 @@ export class SSHTabComponent extends ConnectableTerminalTabComponent<SSHProfile>
         }
     }
 
-    private async initializeSessionMaybeMultiplex (multiplex = true): Promise<void> {
-        this.sshSession = await this.setupOneSession(this.injector, this.profile, multiplex, this.restoreConnectionId)
-        const session = new SSHShellSession(this.injector, this.sshSession, this.profile)
+    private createShellSession (ssh: SSHSession): SSHShellSession {
+        this.sshSession = ssh
+        const session = new SSHShellSession(this.injector, ssh, this.profile)
 
         this.setSession(session)
         this.attachSessionHandler(session.serviceMessage$, msg => {
             msg = msg.replace(/\n/g, '\r\n      ')
             this.write(`\r${colors.black.bgWhite(' SSH ')} ${msg}\r\n`)
-            session.resize(this.size.columns, this.size.rows)
+            if (this.frontendIsReady) {
+                session.resize(this.size.columns, this.size.rows)
+            }
         })
+        return session
+    }
 
-        await session.start({ restoreFromChannelId: this.restoreChannelId ?? null })
+    private async initializeSessionMaybeMultiplex (multiplex = true): Promise<void> {
+        const ssh = await this.setupOneSession(this.injector, this.profile, multiplex, this.restoreConnectionId)
+        const session = this.createShellSession(ssh)
+        await session.start()
         this.restoreConnectionId = null
         this.restoreChannelId = null
 
         this.session?.resize(this.size.columns, this.size.rows)
     }
 
+    override async reconnect (): Promise<void> {
+        this.transferredSessionAttached = false
+        return super.reconnect()
+    }
+
     async initializeSession (): Promise<void> {
+        if (this.transferredSessionAttached) {
+            this.transferredSessionAttached = false
+            if (this.session?.open) {
+                await super.initializeSession()
+                this.session.resize(this.size.columns, this.size.rows)
+            }
+            return
+        }
         await super.initializeSession()
+        // Restart/reopen recovery is lazy and may fall back to a new login.
+        // A live transfer has already claimed the shell before the first focus.
+        if (this.restoreChannelId && !this.attachForTransfer()) {
+            this.restoreChannelId = null
+            this.pendingOutput = undefined
+        }
+        if (this.session?.open) {
+            this.transferredSessionAttached = false
+            this.session.resize(this.size.columns, this.size.rows)
+            return
+        }
         this.noRetryOnFailure = false
         try {
             await this.initializeSessionMaybeMultiplex(true)
@@ -248,15 +292,26 @@ export class SSHTabComponent extends ConnectableTerminalTabComponent<SSHProfile>
     }
 
     async getRecoveryToken (options?: GetRecoveryTokenOptions): Promise<RecoveryToken> {
+        const token = await super.getRecoveryToken(options)
+        // Until first focus the frontend is blank. Forward the original screen
+        // and any new output that is still waiting in the session buffer.
+        if (options?.includeState && !this.frontendIsReady) {
+            token.savedState = this.savedState
+            if (options.includeTerminalModes) {
+                token.terminalModes = this.terminalModes
+                token.pendingOutput = this.session?.snapshotInitialDataBuffer().toString() ?? this.pendingOutput
+            }
+        }
         return {
-            ...await super.getRecoveryToken(options),
+            ...token,
             // The live connection id travels with EVERY token (not just state
-            // transfers): a duplicate/clone then attaches to the already-
-            // authenticated connection even after the profile's auth mode was
-            // switched — no re-prompt while the old connection lives. When it
-            // is gone, attach fails and the new mode authenticates fresh.
-            sshConnectionId: this.sshSession?.getID() ?? null,
-            shellChannelId: options?.includeState ? this.session?.getID() ?? null : null,
+            // transfers): when `reuseSession` is enabled, a duplicate/clone
+            // attaches to the already-authenticated connection even after the
+            // profile's auth mode was switched — no re-prompt while the old
+            // connection lives. When it is gone, attach fails and the new mode
+            // authenticates fresh.
+            sshConnectionId: this.sshSession?.getID() ?? this.restoreConnectionId ?? null,
+            shellChannelId: options?.includeState ? this.session?.getID() ?? this.restoreChannelId ?? null : null,
         }
     }
 

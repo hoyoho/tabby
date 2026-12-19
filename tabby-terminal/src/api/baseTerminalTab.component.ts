@@ -68,6 +68,7 @@ export class BaseTerminalTabComponent<P extends BaseTerminalProfile> extends Ses
     ]
 
     session: BaseSession|null = null
+    override get transferIdentity (): object { return this.session ?? this }
     savedState?: any
     /** Mode snapshot from a live-session transfer (see Frontend.getTerminalModeSnapshot). */
     terminalModes?: any
@@ -818,7 +819,8 @@ export class BaseTerminalTabComponent<P extends BaseTerminalProfile> extends Ses
         }
         this.frontend?.destroy()
         this.frontend = undefined
-        this.content.nativeElement.remove()
+        // A rejected transfer can discard this tab before its first view pass.
+        this.content?.nativeElement.remove()
         this.config.enabledServices(this.decorators).forEach(decorator => {
             try {
                 decorator.detach(this)

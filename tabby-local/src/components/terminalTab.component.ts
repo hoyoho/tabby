@@ -91,13 +91,20 @@ export class TerminalTabComponent extends BaseTerminalTabComponent<LocalProfile>
         // their closure-based accessors into the persisted recovery token.
         const profile = JSON.parse(JSON.stringify(this.profile))
         profile.options.cwd = cwd ?? profile.options.cwd
-        profile.options.restoreFromPTYID = options?.includeState ? this.session?.getID() ?? undefined : undefined
+        const preserveHiddenState = !!(options?.includeState && !this.frontendIsReady)
+        profile.options.restoreFromPTYID = options?.includeState
+            ? this.session?.getID() ?? (preserveHiddenState ? this.profile.options.restoreFromPTYID : undefined) ?? undefined
+            : undefined
         return {
             type: 'app:local-tab',
             profile,
-            savedState: options?.includeState && this.frontend?.saveState({ includeAlternate: options.includeTerminalModes }),
+            savedState: preserveHiddenState
+                ? this.savedState
+                : options?.includeState && this.frontend?.saveState({ includeAlternate: options.includeTerminalModes }),
             // Live-session transfers only (see connectableTerminalTab).
-            terminalModes: options?.includeTerminalModes && this.frontend?.getTerminalModeSnapshot(),
+            terminalModes: preserveHiddenState
+                ? options.includeTerminalModes ? this.terminalModes : undefined
+                : options?.includeTerminalModes && this.frontend?.getTerminalModeSnapshot(),
         }
     }
 
