@@ -137,3 +137,16 @@ test('destroying a session while restore is awaiting detaches or kills immediate
         assert.equal(pty.listenerCount('close'), 0)
     }
 })
+
+test('closing a live POSIX session resolves immediately on exit after SIGTERM without waiting 500ms', async t => {
+    const { session, pty } = await startSession(t, { platform: 'linux' })
+    const closing = session.destroy()
+    assert.equal(pty.kill.mock.callCount(), 1)
+    assert.equal(pty.kill.mock.calls[0].arguments[0], 'SIGTERM')
+    // PTY listeners must still be registered so 'exit' wakes gracefullyKillProcess()
+    assert.equal(pty.listenerCount('exit'), 1)
+    pty.emit('exit', 0)
+    await closing
+    assert.equal(pty.kill.mock.callCount(), 1)
+    assert.equal(pty.listenerCount('exit'), 0)
+})

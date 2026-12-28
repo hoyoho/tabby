@@ -9,6 +9,7 @@ const angular = { Component: decorator, Input: decorator, ViewChild: decorator, 
 const { SSHTabComponent } = loadModule('../tabby-ssh/src/components/sshTab.component.ts', {
     '@angular/core': angular,
     '@biesbjerg/ngx-translate-extract-marker': {},
+    'tabby-core': { SubscriptionContainer: class { subscribe () {} cancelAll () {} } },
     'tabby-terminal': {
         BaseTerminalTabComponent: { styles: [] },
         ConnectableTerminalTabComponent: class {
@@ -84,6 +85,7 @@ const { AppService } = loadModule('../tabby-core/src/services/app.service.ts', {
     '../components/workspace.dragDrop': {
         generateDragId: () => 'move',
         isWorkspaceDraggedOver: () => true,
+        resetWorkspaceDraggedOver: () => {},
         removeDragImageClones: () => document.ghostsRemoved++,
     },
 })
@@ -98,6 +100,7 @@ function moveFixture (t) {
     setupNativeDrag()
 
     const source = new EventEmitter()
+    source.isDestroyed = () => false
     const receiver = new EventEmitter()
     receiver.isDestroyed = () => false
     const send = (name, ...args) => {
@@ -168,7 +171,7 @@ test('a receiver holding a snapshot discards its copy when the source times out'
     const copy = { initialized$: new Subject(), keepAllSessionsAlive: t.mock.fn(), destroy: t.mock.fn() }
     const receivingApp = Object.assign(Object.create(AppService.prototype), {
         tabs: [], addTabRaw (workspace) { this.tabs.push(workspace) },
-        hostApp: { nativeDragState: readSnapshot, requestWorkspaceTransfer: request },
+        hostApp: { nativeDragState: readSnapshot, requestWorkspaceTransfer: request, cancelWorkspaceTransfer: t.mock.fn() },
         tabRecovery: { recoverTab: async () => ({}) },
         tabsService: { create: () => copy },
     })
@@ -321,6 +324,7 @@ test('receiveWorkspace returns false on request timeout and destroys the provisi
                 requestStarted()
                 return new Promise(() => {})
             },
+            cancelWorkspaceTransfer: t.mock.fn(),
         },
         tabRecovery: { recoverTab: async () => ({}) },
         tabsService: { create: () => copy },
@@ -345,6 +349,7 @@ test('nativeDrag cancels transfers on render-process-gone and main-frame navigat
         const { setupNativeDrag } = loadModule('../app/lib/nativeDrag.ts', { electron: { ipcMain } })
         setupNativeDrag()
         const source = new EventEmitter()
+        source.isDestroyed = () => false
         source.send = () => {}
         const receiver = new EventEmitter()
         receiver.isDestroyed = () => false
@@ -365,6 +370,46 @@ test('nativeDrag cancels transfers on render-process-gone and main-frame navigat
             assert.equal(receiver.listenerCount(ev), 0)
         }
     }
+})
+
+test('nativeDrag handles an already-destroyed source without throwing or hanging', async () => {
+    const ipcMain = new EventEmitter()
+    const handlers = new Map()
+    ipcMain.handle = (name, handler) => handlers.set(name, handler)
+    const { setupNativeDrag } = loadModule('../app/lib/nativeDrag.ts', { electron: { ipcMain } })
+    setupNativeDrag()
+
+    const deadSource = new EventEmitter()
+    deadSource.isDestroyed = () => true
+    deadSource.send = () => { throw new Error('webContents destroyed') }
+    const liveReceiver = new EventEmitter()
+    liveReceiver.isDestroyed = () => false
+
+    ipcMain.emit('app:native-drag-start', { sender: deadSource }, 'single-dead', { type: 'app:local' })
+    const acceptDeadEvent = { sender: liveReceiver, returnValue: null }
+    ipcMain.emit('app:native-drag-accepted', acceptDeadEvent, 'single-dead')
+    assert.equal(acceptDeadEvent.returnValue, false)
+    assert.equal(deadSource.listenerCount('destroyed'), 0)
+
+    // Late accept after source already timed out and called native-drag-end returns false.
+    const lateAcceptEvent = { sender: liveReceiver, returnValue: null }
+    ipcMain.emit('app:native-drag-accepted', lateAcceptEvent, 'single-dead')
+    assert.equal(lateAcceptEvent.returnValue, false)
+
+    ipcMain.emit('app:native-drag-start', { sender: deadSource }, 'ws-dead', { type: 'app:split-tab' })
+    assert.equal(await handlers.get('app:workspace-transfer-request')({ sender: liveReceiver }, 'ws-dead'), false)
+    assert.equal(deadSource.listenerCount('destroyed'), 0)
+    assert.equal(liveReceiver.listenerCount('destroyed'), 0)
+
+    // Even if isDestroyed() returns false, a synchronous throw from send() must
+    // clean up the entry and resolve false instead of hanging.
+    const throwingSource = new EventEmitter()
+    throwingSource.isDestroyed = () => false
+    throwingSource.send = () => { throw new Error('send failed') }
+    ipcMain.emit('app:native-drag-start', { sender: throwingSource }, 'ws-throw', { type: 'app:split-tab' })
+    assert.equal(await handlers.get('app:workspace-transfer-request')({ sender: liveReceiver }, 'ws-throw'), false)
+    assert.equal(throwingSource.listenerCount('destroyed'), 0)
+    assert.equal(liveReceiver.listenerCount('destroyed'), 0)
 })
 
 test('hidden local, serial, and telnet tabs preserve live ids and saved state on recovery', async () => {
