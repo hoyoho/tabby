@@ -34,12 +34,20 @@ export function stageBundledConpty () {
         console.info('Bundled ConPTY: node-pty was not rebuilt, using its prebuilt pair')
         return
     }
-    const arch = process.env.ARCH ?? process.arch
+    const rawArch = process.env.ARCH || process.arch
+    const arch = rawArch === 'x86_64' ? 'x64' : rawArch
     const archDir = ARCH_DIRS[arch]
     if (!archDir) {
         throw new Error(`node-pty does not bundle ConPTY binaries for win32/${arch}`)
     }
-    const versionDir = fs.readdirSync(path.join(NODE_PTY_DIR, 'third_party/conpty'))[0]
+    const versionEntries = fs.readdirSync(path.join(NODE_PTY_DIR, 'third_party/conpty'), { withFileTypes: true })
+        .filter(d => d.isDirectory())
+        .map(d => d.name)
+        .sort((a, b) => b.localeCompare(a, undefined, { numeric: true }))
+    const versionDir = versionEntries[0]
+    if (!versionDir) {
+        throw new Error('node-pty third_party/conpty version directory not found')
+    }
     const sourceDir = path.join(NODE_PTY_DIR, 'third_party/conpty', versionDir, archDir)
     const targetDir = path.join(NODE_PTY_DIR, 'build/Release/conpty')
     fs.mkdirSync(targetDir, { recursive: true })
@@ -47,4 +55,8 @@ export function stageBundledConpty () {
         fs.copyFileSync(path.join(sourceDir, file), path.join(targetDir, file))
     }
     console.info(`Staged bundled ConPTY (${versionDir}/${archDir}) -> build/Release/conpty`)
+}
+
+if (process.argv[1] && path.resolve(process.argv[1]) === path.resolve(url.fileURLToPath(import.meta.url))) {
+    stageBundledConpty()
 }

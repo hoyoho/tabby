@@ -5,11 +5,10 @@ import * as vars from './vars.mjs'
 
 const isTag = (process.env.GITHUB_REF || '').startsWith('refs/tags/')
 
-process.env.ARCH = (process.env.ARCH || process.arch) === 'arm' ? 'armv7l' : process.env.ARCH || process.arch
-
 builder({
     dir: true,
     linux: ['deb', 'tar.gz', 'rpm', 'pacman', 'appimage'],
+    x64: process.env.ARCH === 'x64',
     armv7l: process.env.ARCH === 'armv7l',
     arm64: process.env.ARCH === 'arm64',
     config: {

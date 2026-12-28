@@ -7,13 +7,6 @@ import { stageBundledConpty } from './stage-conpty.mjs'
 import * as url from 'url'
 const __dirname = url.fileURLToPath(new URL('.', import.meta.url))
 
-
-if (process.platform === 'win32' || process.platform === 'linux') {
-    process.env.ARCH = ((process.env.ARCH || process.arch) === 'arm') ? 'armv7l' : process.env.ARCH || process.arch
-} else {
-    process.env.ARCH ??= process.arch
-}
-
 let lifecycles = []
 let builds = []
 for (let dir of ['app', 'tabby-core', 'tabby-local', 'tabby-ssh', 'tabby-terminal']) {
@@ -22,10 +15,6 @@ for (let dir of ['app', 'tabby-core', 'tabby-local', 'tabby-ssh', 'tabby-termina
         electronVersion: vars.electronVersion,
         arch: process.env.ARCH,
         force: true,
-    })
-    build.catch(e => {
-        console.error(e)
-        process.exit(1)
     })
     builds.push(build)
     lifecycles.push([build.lifecycle, dir])
@@ -39,7 +28,14 @@ for (let [lc, dir] of lifecycles) {
     })
 }
 
-await Promise.all(builds)
+const results = await Promise.allSettled(builds)
+const failed = results.filter(r => r.status === 'rejected')
+if (failed.length) {
+    for (const f of failed) {
+        console.error(f.reason)
+    }
+    process.exit(1)
+}
 
 // node-gyp's clean step wiped node-pty's bundled conpty.dll + OpenConsole.exe out
 // of build/Release, so put them back for the arch being built.

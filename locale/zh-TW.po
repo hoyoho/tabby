@@ -2735,3 +2735,54 @@ msgstr "拖動時停用背景模糊"
 
 msgid "Prevents flicker while moving or resizing the window"
 msgstr "防止移動或調整視窗大小時出現閃爍"
+
+msgid "OSC 52 clipboard write"
+msgstr "OSC 52 剪貼簿寫入"
+
+msgid "Allow terminal applications to write to the system clipboard via OSC 52"
+msgstr "允許終端機應用程式透過 OSC 52 寫入系統剪貼簿"
+
+msgid "Prompt"
+msgstr "詢問"
+
+msgid "On"
+msgstr "開啟"
+
+msgid "Allow terminal application to copy to clipboard?"
+msgstr "允許終端機應用程式複製到剪貼簿嗎？"
+
+msgid "Open administrator profile \"{name}\"?"
+msgstr "以系統管理員身分開啟設定檔「{name}」？"
+
+msgid "Connect to \"{query}\" ({provider})?"
+msgstr "連線到「{query}」({provider})？"
+
+msgid "Connect"
+msgstr "連線"
+
+msgid "Could not parse config file"
+msgstr "無法解析設定檔"
+
+msgid "Failed to open file for editing: {error}"
+msgstr "無法開啟檔案進行編輯：{error}"
+
+msgid "Refusing to open executable file \"{name}\" directly. Download it instead."
+msgstr "拒絕直接開啟可執行檔「{name}」。請改用下載。"
+
+msgid "Failed to start shell: {error}"
+msgstr "啟動 Shell 失敗：{error}"
+
+msgid "Failed to delete \"{path}\": {error}"
+msgstr "刪除「{path}」失敗：{error}"
+
+msgid "Failed to upload file: {error}"
+msgstr "上傳檔案失敗：{error}"
+
+msgid "Failed to upload folder: {error}"
+msgstr "上傳資料夾失敗：{error}"
+
+msgid "Failed to download file: {error}"
+msgstr "下載檔案失敗：{error}"
+
+msgid "A ZMODEM upload is already in progress"
+msgstr "已有 ZMODEM 上傳正在進行"

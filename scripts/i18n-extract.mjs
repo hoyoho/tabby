@@ -1,8 +1,8 @@
 #!/usr/bin/env node
 import sh from 'shelljs'
 import fs from 'node:fs/promises'
-import { resolve } from 'node:path'
-import { platform } from 'node:os'
+import path from 'node:path'
+import { createRequire } from 'node:module'
 import * as vars from './vars.mjs'
 import log from 'npmlog'
 import { GettextExtractor, JsExtractors, HtmlExtractors } from 'gettext-extractor'
@@ -12,25 +12,29 @@ let extractor = new GettextExtractor()
 const tempOutput = 'locale/app.new.pot'
 const pot = 'locale/app.pot'
 const tempHtml = 'locale/tmp-html'
-const isWindows = platform() === 'win32'
 
 ;(async () => {
     sh.mkdir('-p', tempHtml)
     const { spawnSync } = await import('node:child_process')
+    const require = createRequire(import.meta.url)
+    const pug = require('pug')
+    const pugOptions = require('./pug-options.js')
 
-    // pug binary path differs by platform
-    const pugBin = isWindows
-        ? resolve('node_modules/.bin/pug.cmd')
-        : resolve('node_modules/.bin/pug')
+    const pugFiles = sh.find(vars.builtinPlugins)
+        .filter(f => f.endsWith('.pug') && !f.includes('node_modules') && (f.includes('/src/') || f.includes('\\src\\')))
 
-    for (const plugin of vars.builtinPlugins) {
-        log.info('compile-pug', plugin)
-        const r = spawnSync(pugBin, ['--doctype', 'html', '-s', '--pretty', '-O', 'scripts/pug-options.js', '-o', `${tempHtml}/${plugin}`, plugin], {
-            shell: isWindows,  // .cmd requires shell on Windows
-            timeout: 30000,
-        })
-        if (r.status !== 0) {
-            log.warn('compile-pug', `failed for ${plugin}, skipping`)
+    for (const file of pugFiles) {
+        try {
+            const html = pug.renderFile(file, {
+                doctype: 'html',
+                pretty: true,
+                ...pugOptions,
+            })
+            const outPath = path.join(tempHtml, file.replace(/\.pug$/, '.html'))
+            await fs.mkdir(path.dirname(outPath), { recursive: true })
+            await fs.writeFile(outPath, html, 'utf-8')
+        } catch (err) {
+            log.warn('compile-pug', `failed for ${file}, skipping: ${err.message}`)
         }
     }
 
@@ -63,7 +67,6 @@ const isWindows = platform() === 'win32'
     // `{{`), which gettext-extractor's HtmlExtractors doesn't handle.
     log.info('extract-pipes')
     const pipePattern = /(?:'([^']+)'|"([^"]+)")\s*\|\s*translate/g
-    const pugFiles = sh.find('.').filter(f => f.endsWith('.pug') && f.includes('/src/'))
     const pipeMessages = new Set()
     for (const file of pugFiles) {
         const content = await fs.readFile(file, 'utf-8')
@@ -81,7 +84,7 @@ const isWindows = platform() === 'win32'
     const existingPot = await fs.readFile(tempOutput, 'utf-8')
     const newEntries = []
     for (const msgid of pipeMessages) {
-        const escaped = msgid.replace(/"/g, '\\"').replace(/\n/g, '\\n')
+        const escaped = msgid.replace(/\\/g, '\\\\').replace(/"/g, '\\"').replace(/\n/g, '\\n')
         if (!existingPot.includes(`msgid "${escaped}"`)) {
             newEntries.push(`\nmsgid "${escaped}"\nmsgstr ""\n`)
         }
@@ -95,7 +98,7 @@ const isWindows = platform() === 'win32'
 
     // Normalize pot file with msgcat if available (Linux/macOS),
     // otherwise just rename directly (Windows doesn't have msgcat by default)
-    if (!isWindows) {
+    if (process.platform !== 'win32') {
         const msgcatResult = spawnSync('msgcat', ['-s', tempOutput], { encoding: 'utf-8' })
         if (msgcatResult.status === 0) {
             await fs.writeFile(pot, msgcatResult.stdout, 'utf-8')

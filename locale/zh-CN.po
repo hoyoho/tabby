@@ -2828,3 +2828,51 @@ msgstr "使用 Tabby 内置的 ConPTY（来自 Windows Terminal），而不是 W
 
 msgid "Toggle the Option key between Meta and normal (macOS)"
 msgstr "切换 Option 键的 Meta / 普通模式（macOS）"
+
+msgid "OSC 52 clipboard write"
+msgstr "OSC 52 剪贴板写入"
+
+msgid "Allow terminal applications to write to the system clipboard via OSC 52"
+msgstr "允许终端应用通过 OSC 52 写入系统剪贴板"
+
+msgid "Prompt"
+msgstr "询问"
+
+msgid "On"
+msgstr "开启"
+
+msgid "Allow terminal application to copy to clipboard?"
+msgstr "允许终端应用复制到剪贴板吗？"
+
+msgid "Open administrator profile \"{name}\"?"
+msgstr "以管理员身份打开配置文件“{name}”？"
+
+msgid "Connect to \"{query}\" ({provider})?"
+msgstr "连接到“{query}”({provider})？"
+
+msgid "Connect"
+msgstr "连接"
+
+msgid "Could not parse config file"
+msgstr "无法解析配置文件"
+
+msgid "Failed to open file for editing: {error}"
+msgstr "无法打开文件进行编辑：{error}"
+
+msgid "Refusing to open executable file \"{name}\" directly. Download it instead."
+msgstr "拒绝直接打开可执行文件“{name}”。请先下载后再处理。"
+
+msgid "Failed to start shell: {error}"
+msgstr "启动 Shell 失败：{error}"
+
+msgid "Failed to delete \"{path}\": {error}"
+msgstr "删除“{path}”失败：{error}"
+
+msgid "Failed to upload file: {error}"
+msgstr "上传文件失败：{error}"
+
+msgid "Failed to upload folder: {error}"
+msgstr "上传文件夹失败：{error}"
+
+msgid "Failed to download file: {error}"
+msgstr "下载文件失败：{error}"

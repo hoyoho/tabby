@@ -3,20 +3,22 @@ import * as fs from 'fs'
 import * as semver from 'semver'
 import * as childProcess from 'child_process'
 
-process.env.ARCH = ((process.env.ARCH || process.arch) === 'arm') ? 'armv7l' : (process.env.ARCH || process.arch)
+const rawArch = process.env.ARCH || process.arch
+process.env.ARCH = rawArch === 'arm' ? 'armv7l' : rawArch === 'x86_64' ? 'x64' : rawArch
 
 import * as url from 'url'
 const __dirname = url.fileURLToPath(new URL('.', import.meta.url))
 
 const electronInfo = JSON.parse(fs.readFileSync(path.resolve(__dirname, '../node_modules/electron/package.json')))
 
-export let version = childProcess.execSync('git describe --tags', { encoding: 'utf-8' })
-version = version.substring(1).trim()
-version = version.replace('-', '-c')
-
-if (version.includes('-c')) {
-    version = semver.inc(version, 'prepatch').replace('-0', `-nightly.${process.env.REV ?? 0}`)
-}
+// `git describe --tags` outputs `<tag>-<N>-g<hash>` when commits exist after a tag,
+// or `<tag>` directly on a tag (including prerelease tags like v1.2.3-beta.1).
+const rawDescribe = childProcess.execSync('git describe --tags', { encoding: 'utf-8' }).trim().replace(/^v/, '')
+const postTagMatch = /^(.*)-(\d+)-g[0-9a-f]+$/i.exec(rawDescribe)
+const bumped = postTagMatch ? semver.inc(postTagMatch[1], 'prepatch') : null
+export let version = bumped
+    ? bumped.replace('-0', `-nightly.${process.env.REV ?? 0}`)
+    : rawDescribe
 
 const manifest = JSON.parse(fs.readFileSync(path.resolve(__dirname, '../plugins.json'), 'utf8'))
 

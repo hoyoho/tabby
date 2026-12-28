@@ -2946,3 +2946,68 @@ msgstr ""
 #: tabby-settings/src/components/profilesSettingsTab.component.ts:119
 msgid "{name} copy"
 msgstr ""
+
+#: tabby-terminal/src/components/terminalConfigTab.component.pug
+msgid "OSC 52 clipboard write"
+msgstr ""
+
+#: tabby-terminal/src/components/terminalConfigTab.component.pug
+msgid "Allow terminal applications to write to the system clipboard via OSC 52"
+msgstr ""
+
+#: tabby-terminal/src/components/terminalConfigTab.component.pug
+msgid "Prompt"
+msgstr ""
+
+#: tabby-terminal/src/components/terminalConfigTab.component.pug
+msgid "On"
+msgstr ""
+
+#: tabby-terminal/src/api/baseTerminalTab.component.ts
+msgid "Allow terminal application to copy to clipboard?"
+msgstr ""
+
+#: tabby-core/src/cli.ts
+#: tabby-local/src/cli.ts
+msgid "Open administrator profile \"{name}\"?"
+msgstr ""
+
+#: tabby-core/src/cli.ts
+msgid "Connect to \"{query}\" ({provider})?"
+msgstr ""
+
+#: tabby-core/src/cli.ts
+msgid "Connect"
+msgstr ""
+
+#: tabby-core/src/services/config.service.ts
+msgid "Could not parse config file"
+msgstr ""
+
+#: tabby-electron/src/sftpContextMenu.ts
+msgid "Failed to open file for editing: {error}"
+msgstr ""
+
+#: tabby-electron/src/sftpContextMenu.ts
+msgid "Refusing to open executable file \"{name}\" directly. Download it instead."
+msgstr ""
+
+#: tabby-local/src/components/terminalTab.component.ts
+msgid "Failed to start shell: {error}"
+msgstr ""
+
+#: tabby-ssh/src/components/sftpDeleteModal.component.ts
+msgid "Failed to delete \"{path}\": {error}"
+msgstr ""
+
+#: tabby-ssh/src/components/sftpPanel.component.ts
+msgid "Failed to upload file: {error}"
+msgstr ""
+
+#: tabby-ssh/src/components/sftpPanel.component.ts
+msgid "Failed to upload folder: {error}"
+msgstr ""
+
+#: tabby-ssh/src/components/sftpPanel.component.ts
+msgid "Failed to download file: {error}"
+msgstr ""
