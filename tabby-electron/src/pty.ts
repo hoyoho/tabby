@@ -50,7 +50,7 @@ export class ElectronPTYInterface extends PTYInterface {
         return new ElectronPTYProxy(id, this.zone)
     }
 
-    async restore (id: string): Promise<ElectronPTYProxy|null> {
+    override restoreSync (id: string): ElectronPTYProxy|null {
         // Claims ownership of a live PTY (cross-window transfer). The generic
         // `pty:attach` endpoint mirrors serial/telnet.
         if (ipcRenderer.sendSync('pty:attach', id)) {
@@ -58,12 +58,17 @@ export class ElectronPTYInterface extends PTYInterface {
         }
         return null
     }
+
+    async restore (id: string): Promise<ElectronPTYProxy|null> {
+        return this.restoreSync(id)
+    }
 }
 
 // eslint-disable-next-line @typescript-eslint/no-extraneous-class
 export class ElectronPTYProxy extends PTYProxy {
     private subscriptions: Map<string, any> = new Map()
     private truePID: Promise<number>
+    private detached = false
 
     constructor (
         private id: string,
@@ -113,6 +118,10 @@ export class ElectronPTYProxy extends PTYProxy {
 
     subscribe (event: string, handler: (..._: any[]) => void): void {
         const key = `pty:${this.id}:${event}`
+        const existing = this.subscriptions.get(key)
+        if (existing) {
+            ipcRenderer.off(key, existing)
+        }
         const newHandler = (_event, ...args) => handler(...args)
         this.subscriptions.set(key, newHandler)
         ipcRenderer.on(key, newHandler)
@@ -123,12 +132,16 @@ export class ElectronPTYProxy extends PTYProxy {
     }
 
     unsubscribeAll (): void {
-        for (const k of this.subscriptions.keys()) {
-            ipcRenderer.off(k, this.subscriptions.get(k))
+        for (const [k, handler] of this.subscriptions) {
+            ipcRenderer.off(k, handler)
         }
-        // Notify the main process that this window no longer owns the PTY so
-        // a kept-alive (dragged) session enters the abandonment countdown.
-        ipcRenderer.send('pty:detach', this.id)
+        this.subscriptions.clear()
+        if (!this.detached) {
+            this.detached = true
+            // Notify the main process once that this window no longer owns the
+            // PTY so a kept-alive (dragged) session enters the grace countdown.
+            ipcRenderer.send('pty:detach', this.id)
+        }
     }
 
     async resize (columns: number, rows: number): Promise<void> {
@@ -194,7 +207,11 @@ export class ElectronPTYProxy extends PTYProxy {
         if (!pid) {
             return null
         }
-        return withTimeout(Promise.resolve(getWorkingDirectoryFromPID(pid)), 3000, null)
+        try {
+            return getWorkingDirectoryFromPID(pid)
+        } catch {
+            return null
+        }
     }
 
 }

@@ -25,6 +25,7 @@ export const GRACE_PERIOD_MS = 10000
 export abstract class HostedConnection {
     closed = false
     readonly attachers = new Set<number>()
+    private attacherCounts = new Map<number, number>()
     private graceTimer: ReturnType<typeof setTimeout>|null = null
     private cleanup: (() => void)|null = null
 
@@ -35,8 +36,43 @@ export abstract class HostedConnection {
         private readonly gracePeriodMs = GRACE_PERIOD_MS,
     ) {
         if (initialAttacher !== undefined) {
-            this.attachers.add(initialAttacher)
+            this.addAttacher(initialAttacher)
         }
+    }
+
+    /** Ref-counted window claim so two proxies briefly coexisting in the same window do not drop each other on detach. */
+    addAttacher (webContentsId: number): void {
+        const next = (this.attacherCounts.get(webContentsId) ?? 0) + 1
+        this.attacherCounts.set(webContentsId, next)
+        this.attachers.add(webContentsId)
+    }
+
+    /** Decrements one proxy's claim; removes the window only when its last proxy detaches. */
+    removeAttacher (webContentsId: number): boolean {
+        const current = this.attacherCounts.get(webContentsId)
+        if (!current) {
+            return this.attachers.delete(webContentsId)
+        }
+        if (current > 1) {
+            this.attacherCounts.set(webContentsId, current - 1)
+            return false
+        }
+        this.attacherCounts.delete(webContentsId)
+        return this.attachers.delete(webContentsId)
+    }
+
+    /** Returns true if another window or another proxy in the same window holds a claim. */
+    hasOtherClaims (webContentsId: number): boolean {
+        if (this.attachers.size > 1) {
+            return true
+        }
+        return (this.attacherCounts.get(webContentsId) ?? 0) > 1
+    }
+
+    /** Drops every claim held by a window that closed or reloaded. */
+    dropAttacher (webContentsId: number): boolean {
+        this.attacherCounts.delete(webContentsId)
+        return this.attachers.delete(webContentsId)
     }
 
     cancelGrace (): void {
@@ -69,6 +105,11 @@ export abstract class HostedConnection {
         this.doDestroy()
     }
 
+    /** Tears down the connection; subclasses (PTY) may forward a POSIX signal. */
+    kill (_signal?: string): void {
+        this.destroy()
+    }
+
     write (data: Buffer): void {
         if (this.closed) {
             return
@@ -77,6 +118,12 @@ export abstract class HostedConnection {
             this.doWrite(data)
         } catch { /* connection may have just died */ }
     }
+
+    /** Called when a renderer attaches; subclasses may reset/resume flow control. */
+    onAttach (): void { /* optional hook */ }
+
+    /** Called when the last renderer detaches; subclasses may pause delivery. */
+    onDetach (): void { /* optional hook */ }
 
     /** Lets the owning manager drop its registry entry once the connection is done. */
     bindCleanup (fn: () => void): void {
@@ -111,7 +158,10 @@ export function dropWindowClaims (
         if (!conn) {
             continue
         }
-        if (conn.attachers.delete(webContentsId)) {
+        if (conn.dropAttacher(webContentsId)) {
+            if (!conn.attachers.size && !conn.closed) {
+                conn.onDetach()
+            }
             conn.armGrace()
         }
     }

@@ -19,6 +19,7 @@ export class RecoveryProvider extends TabRecoveryProvider<TerminalTabComponent> 
                 profile: this.injector.get(ProfilesService).getConfigProxyForProfile(recoveryToken.profile),
                 savedState: recoveryToken.savedState,
                 terminalModes: recoveryToken.terminalModes,
+                pendingOutput: recoveryToken.pendingOutput,
             },
         }
     }

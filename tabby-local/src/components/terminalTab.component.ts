@@ -1,4 +1,4 @@
-import { Component, Injector, Inject, Optional } from '@angular/core'
+import { Component, Injector, Inject, Input, Optional } from '@angular/core'
 import { BaseTabProcess, WIN_BUILD_CONPTY_SUPPORTED, isWindowsBuild, GetRecoveryTokenOptions, Platform } from 'tabby-core'
 import { BaseTerminalTabComponent } from 'tabby-terminal'
 import { LocalProfile, UACService } from '../api'
@@ -13,6 +13,8 @@ import { Session } from '../session'
 })
 export class TerminalTabComponent extends BaseTerminalTabComponent<LocalProfile> {
     session: Session|null = null
+    private transferredSessionAttached = false
+    @Input() pendingOutput?: string
 
     // eslint-disable-next-line @typescript-eslint/no-useless-constructor
     constructor (
@@ -47,8 +49,32 @@ export class TerminalTabComponent extends BaseTerminalTabComponent<LocalProfile>
         super.ngOnInit()
     }
 
+    override attachForTransfer (): boolean {
+        const ptyId = this.profile.options.restoreFromPTYID
+        if (!ptyId) {
+            return true
+        }
+        const session = new Session(this.injector)
+        if (!session.attachTransferred(ptyId, this.profile.options, this.pendingOutput)) {
+            return false
+        }
+        this.profile.options.restoreFromPTYID = null
+        this.pendingOutput = undefined
+        this.setSession(session)
+        this.transferredSessionAttached = true
+        this.recoveryStateChangedHint.next()
+        return true
+    }
+
     protected onFrontendReady (): void {
-        this.initializeSession(this.size.columns, this.size.rows)
+        if (this.transferredSessionAttached) {
+            this.transferredSessionAttached = false
+            if (this.session?.open) {
+                this.session.resize(this.size.columns, this.size.rows)
+            }
+        } else {
+            this.initializeSession(this.size.columns, this.size.rows)
+        }
         super.onFrontendReady()
     }
 
@@ -56,17 +82,32 @@ export class TerminalTabComponent extends BaseTerminalTabComponent<LocalProfile>
 
         const session = new Session(this.injector)
 
-        if (this.profile.options.runAsAdministrator && this.uac?.isAvailable) {
-            this.profile = {
-                ...this.profile,
-                options: this.uac.patchSessionOptionsForUAC(this.profile.options),
-            }
-        }
+        const restoreFromPTYID = this.profile.options.restoreFromPTYID
+        const pendingOutput = this.pendingOutput
+        this.profile.options.restoreFromPTYID = null
+        this.pendingOutput = undefined
 
-        session.start({
-            ...this.profile.options,
+        // Patch only the transient start options, never this.profile — otherwise
+        // duplicating or recovering the tab would nest UAC.exe repeatedly.
+        // Skip UAC patching when restoring an already-running PTY so isWSL
+        // detection still sees the original command.
+        const startOptions = !restoreFromPTYID && this.profile.options.runAsAdministrator && this.uac?.isAvailable
+            ? this.uac.patchSessionOptionsForUAC(this.profile.options)
+            : this.profile.options
+
+        void session.start({
+            ...startOptions,
+            restoreFromPTYID,
             width: columns,
             height: rows,
+        }, pendingOutput).catch(err => {
+            this.logger.error('Failed to start local session:', err)
+            if (!this.isTerminating) {
+                const msg = err instanceof Error ? err.message : String(err)
+                this.notifications.error(this.translate.instant('Failed to start shell: {error}', { error: msg }))
+                void this.write(`\r\nFailed to start shell: ${msg}\r\n`)
+            }
+            void session.destroy()
         })
 
         this.setSession(session)
@@ -105,6 +146,9 @@ export class TerminalTabComponent extends BaseTerminalTabComponent<LocalProfile>
             terminalModes: preserveHiddenState
                 ? options.includeTerminalModes ? this.terminalModes : undefined
                 : options?.includeTerminalModes && this.frontend?.getTerminalModeSnapshot(),
+            pendingOutput: preserveHiddenState && options.includeTerminalModes
+                ? this.session?.snapshotInitialDataBuffer().toString('latin1') ?? this.pendingOutput
+                : undefined,
         }
     }
 

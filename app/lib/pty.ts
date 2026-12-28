@@ -1,4 +1,4 @@
-import { ipcMain, utilityProcess, UtilityProcess } from 'electron'
+import { ipcMain, powerMonitor, utilityProcess, UtilityProcess } from 'electron'
 import * as path from 'path'
 import { v4 as uuidv4 } from 'uuid'
 import { Application } from './app'
@@ -29,10 +29,17 @@ class PTYHost {
     private pending: PTYHostCommand[] = []
     private pingTimer: ReturnType<typeof setInterval>|null = null
     private pongTimer: ReturnType<typeof setTimeout>|null = null
+    private exitFallbackTimer: ReturnType<typeof setTimeout>|null = null
 
-    constructor (private manager: PTYManager) {
+    constructor (private manager: PTYManager, public readonly perSession: boolean) {
         this.process = utilityProcess.fork(path.join(__dirname, 'ptyHost.js'), [], { serviceName: 'tabby-pty-host' })
         this.process.on('spawn', () => {
+            if (this.killed) {
+                try {
+                    this.process.kill()
+                } catch { /* ignore */ }
+                return
+            }
             this.ready = true
             const pending = this.pending
             this.pending = []
@@ -43,12 +50,15 @@ class PTYHost {
         })
         this.process.on('message', (message: PTYHostEvent) => {
             if (message.t === 'pong') {
-                this.armPongTimeout()
+                this.clearPongTimeout()
                 return
             }
             this.manager.onHostMessage(this, message)
         })
         this.process.on('exit', () => {
+            this.killed = true
+            this.ready = false
+            this.pending = []
             this.disposeTimers()
             this.manager.onHostExit(this)
         })
@@ -80,28 +90,79 @@ class PTYHost {
         }
         this.killed = true
         this.disposeTimers()
+        let killAccepted = false
         try {
-            this.process.kill()
+            killAccepted = this.process.kill()
         } catch { /* already gone */ }
+        // If kill() failed (process not yet spawned or already dead) or a hung
+        // POSIX host ignores SIGTERM, force cleanup after a short grace window
+        // and escalate to SIGKILL so connections never stay wedged.
+        const fallbackDelay = killAccepted ? 2000 : 0
+        this.exitFallbackTimer = setTimeout(() => {
+            this.exitFallbackTimer = null
+            if (process.platform !== 'win32') {
+                const pid = this.process.pid
+                if (pid && pid > 0) {
+                    try {
+                        process.kill(pid, 'SIGKILL')
+                    } catch { /* already exited */ }
+                }
+            }
+            this.manager.onHostExit(this)
+        }, fallbackDelay)
+        this.exitFallbackTimer.unref()
+    }
+
+    /** Pause watchdog timers across OS sleep so waking up never triggers a false hang kill. */
+    suspendWatchdog (): void {
+        if (this.killed) {
+            return
+        }
+        if (this.pingTimer) {
+            clearInterval(this.pingTimer)
+            this.pingTimer = null
+        }
+        this.clearPongTimeout()
+    }
+
+    /** Re-arm watchdog timers after OS resume. */
+    resumeWatchdog (): void {
+        if (this.killed || !this.ready || this.pingTimer) {
+            return
+        }
+        this.armPing()
     }
 
     private armPing (): void {
         this.pingTimer = setInterval(() => {
             this.send({ t: 'ping' })
-            this.armPongTimeout()
+            if (!this.pongTimer) {
+                this.armPongTimeout()
+            }
         }, PING_INTERVAL_MS)
+        this.pingTimer.unref()
+        // Send the initial probe immediately so the first pong timeout does
+        // not implicitly rely on PING_INTERVAL_MS < PONG_TIMEOUT_MS.
+        this.send({ t: 'ping' })
         this.armPongTimeout()
     }
 
     private armPongTimeout (): void {
-        if (this.pongTimer) {
-            clearTimeout(this.pongTimer)
-        }
+        this.clearPongTimeout()
         this.pongTimer = setTimeout(() => {
+            this.pongTimer = null
             // The host stopped answering: it is hung. Killing it turns "all local
             // terminals stall forever" into "they close and the host restarts".
             this.manager.onHostHung(this)
         }, PONG_TIMEOUT_MS)
+        this.pongTimer.unref()
+    }
+
+    private clearPongTimeout (): void {
+        if (this.pongTimer) {
+            clearTimeout(this.pongTimer)
+            this.pongTimer = null
+        }
     }
 
     private disposeTimers (): void {
@@ -109,9 +170,10 @@ class PTYHost {
             clearInterval(this.pingTimer)
             this.pingTimer = null
         }
-        if (this.pongTimer) {
-            clearTimeout(this.pongTimer)
-            this.pongTimer = null
+        this.clearPongTimeout()
+        if (this.exitFallbackTimer) {
+            clearTimeout(this.exitFallbackTimer)
+            this.exitFallbackTimer = null
         }
     }
 }
@@ -129,6 +191,10 @@ class PTYConnection extends HostedConnection {
     private pidSettled = false
     private pidWaiters: ((pid: number) => void)[] = []
     private cleaned = false
+    private exitEmitted = false
+    private closeEmitted = false
+    private pendingTerminalEvents: { event: string, args: any[] }[] = []
+    private closeFallbackTimer: ReturnType<typeof setTimeout>|null = null
 
     constructor (id: string, app: Application, public host: PTYHost, initialAttacher?: number) {
         super(id, app, initialAttacher)
@@ -156,24 +222,123 @@ class PTYConnection extends HostedConnection {
         this.host.send({ t: 'ack', id: this.id, length })
     }
 
+    override onAttach (): void {
+        this.host.send({ t: 'reset-in-flight', id: this.id })
+        if (this.pendingTerminalEvents.length && this.attachers.size > 0) {
+            const pending = this.pendingTerminalEvents
+            this.pendingTerminalEvents = []
+            // Defer terminal replay one tick so ptyHost's reset-in-flight data
+            // frames reach the renderer ahead of exit/close.
+            setImmediate(() => {
+                if (!this.attachers.size && !this.closed) {
+                    this.pendingTerminalEvents.unshift(...pending)
+                    return
+                }
+                for (const item of pending) {
+                    this.deliverTerminalEvent(item.event, item.args)
+                }
+            })
+        }
+    }
+
+    override onDetach (): void {
+        this.host.send({ t: 'pause-delivery', id: this.id, paused: true })
+    }
+
+    override kill (signal?: string): void {
+        this.cancelGrace()
+        if (!this.closed) {
+            this.closed = true
+            this.host.send({ t: 'kill', id: this.id, signal })
+            if (this.pendingTerminalEvents.length) {
+                this.pendingTerminalEvents = []
+                if (!this.closeEmitted) {
+                    this.closeEmitted = true
+                    this.emit('close')
+                }
+                this.finalizeCleanup()
+            }
+            return
+        }
+        // Allow escalating signals (e.g. SIGTERM -> SIGKILL on POSIX) while
+        // the PTY is still shutting down in ptyHost.
+        if (signal && !this.cleaned) {
+            this.host.send({ t: 'kill', id: this.id, signal })
+        }
+    }
+
     protected doWrite (data: Buffer): void {
         this.host.send({ t: 'write', id: this.id, data })
     }
 
     protected doDestroy (): void {
         this.host.send({ t: 'kill', id: this.id })
+        if (this.pendingTerminalEvents.length) {
+            // The PTY already exited/closed in ptyHost during a zero-attacher
+            // gap and no target ever attached, so ptyHost will not emit another
+            // exit/close — finalize registry and host accounting now.
+            this.pendingTerminalEvents = []
+            this.finalizeCleanup()
+        }
     }
 
     /** A node-pty event from the host; exit/close finalise the connection. */
     onHostEvent (event: string, args: any[]): void {
-        this.emit(event, ...args)
-        if ((event === 'exit' || event === 'close') && !this.cleaned) {
-            this.cleaned = true
-            this.cancelGrace()
+        const isExit = event === 'exit'
+        const isClose = event === 'close'
+        if ((isExit || isClose) && !this.attachers.size && !this.closed) {
+            // Buffer terminal events during a zero-attacher cross-window
+            // transfer gap so the target window receives buffered output and
+            // exit/close on attach (or grace timer destroys if abandoned).
             if (!this.pidSettled) {
                 this.settlePID(0)
             }
-            this.notifyClosed()
+            this.pendingTerminalEvents.push({ event, args })
+            return
+        }
+        if (isExit || isClose) {
+            this.deliverTerminalEvent(event, args)
+            return
+        }
+        this.emit(event, ...args)
+    }
+
+    private deliverTerminalEvent (event: string, args: any[]): void {
+        const isExit = event === 'exit'
+        const isClose = event === 'close'
+        if (isExit) {
+            if (this.exitEmitted) {
+                return
+            }
+            this.exitEmitted = true
+        }
+        if (isClose) {
+            if (this.closeEmitted) {
+                return
+            }
+            this.closeEmitted = true
+        }
+        this.closed = true
+        this.cancelGrace()
+        if (!this.pidSettled) {
+            this.settlePID(0)
+        }
+        this.emit(event, ...args)
+        if (isClose || isExit && process.platform === 'win32') {
+            this.finalizeCleanup()
+        } else if (isExit && !this.cleaned && !this.closeFallbackTimer) {
+            // POSIX PTYs may still drain trailing data and emit 'close' after
+            // 'exit' (needed for pauseAfterExit). Keep the entry until 'close',
+            // with a fallback slightly longer than ptyHost's 1000ms dispose.
+            this.closeFallbackTimer = setTimeout(() => {
+                this.closeFallbackTimer = null
+                if (!this.closeEmitted) {
+                    this.closeEmitted = true
+                    this.emit('close')
+                }
+                this.finalizeCleanup()
+            }, 1500)
+            this.closeFallbackTimer.unref()
         }
     }
 
@@ -182,8 +347,23 @@ class PTYConnection extends HostedConnection {
         this.closed = true
         this.cancelGrace()
         this.settlePID(0)
-        this.emit('exit', { exitCode: -1 })
-        this.emit('close')
+        if (!this.exitEmitted) {
+            this.exitEmitted = true
+            this.emit('exit', { exitCode: -1 })
+        }
+        if (!this.closeEmitted) {
+            this.closeEmitted = true
+            this.emit('close')
+        }
+        this.finalizeCleanup()
+    }
+
+    private finalizeCleanup (): void {
+        this.pendingTerminalEvents = []
+        if (this.closeFallbackTimer) {
+            clearTimeout(this.closeFallbackTimer)
+            this.closeFallbackTimer = null
+        }
         if (!this.cleaned) {
             this.cleaned = true
             this.notifyClosed()
@@ -213,13 +393,32 @@ class PTYConnection extends HostedConnection {
  * Windows, where the native teardown is the fragile one.
  */
 export class PTYManager {
-    private connections: Record<string, PTYConnection|undefined> = {}
+    private connections: Record<string, PTYConnection|undefined> = Object.create(null)
     private hosts = new Set<PTYHost>()
     private sharedHost: PTYHost|null = null
     private app!: Application
+    private powerListenersBound = false
+    private readonly onPowerSuspend = (): void => {
+        for (const host of this.hosts) {
+            host.suspendWatchdog()
+        }
+    }
+
+    private readonly onPowerResume = (): void => {
+        for (const host of this.hosts) {
+            host.resumeWatchdog()
+        }
+    }
 
     init (app: Application): void {
         this.app = app
+
+        // eslint-disable-next-line @typescript-eslint/no-unnecessary-condition
+        if (!this.powerListenersBound && typeof powerMonitor?.on === 'function') {
+            this.powerListenersBound = true
+            powerMonitor.on('suspend', this.onPowerSuspend)
+            powerMonitor.on('resume', this.onPowerResume)
+        }
 
         ipcMain.on('pty:spawn', (event, ...options) => {
             const id = uuidv4().toString()
@@ -258,6 +457,12 @@ export class PTYManager {
     }
 
     destroyAll (): void {
+        // eslint-disable-next-line @typescript-eslint/no-unnecessary-condition
+        if (this.powerListenersBound && typeof powerMonitor?.off === 'function') {
+            this.powerListenersBound = false
+            powerMonitor.off('suspend', this.onPowerSuspend)
+            powerMonitor.off('resume', this.onPowerResume)
+        }
         destroyAllConnections(this.connections)
         for (const host of this.hosts) {
             host.terminate()
@@ -309,25 +514,34 @@ export class PTYManager {
 
     /** @hidden host callback: hung (watchdog timeout) — kill and let exit clean up. */
     onHostHung (host: PTYHost): void {
+        // Drop sharedHost immediately so new tabs spawned before the OS exit
+        // event arrives do not attach to a dying host.
+        if (this.sharedHost === host) {
+            this.sharedHost = null
+        }
         host.terminate()
     }
 
     private assignHost (): PTYHost {
         if (this.mode === 'per-session') {
-            const host = new PTYHost(this)
+            const host = new PTYHost(this, true)
             this.hosts.add(host)
             return host
         }
         if (!this.sharedHost) {
-            this.sharedHost = new PTYHost(this)
+            this.sharedHost = new PTYHost(this, false)
             this.hosts.add(this.sharedHost)
         }
         return this.sharedHost
     }
 
     private maybeReap (host: PTYHost): void {
-        // Per-session hosts are never reused: drop them as soon as they idle.
-        if (this.mode === 'per-session' && host.activeCount === 0 && host.pendingConsoleQueries === 0) {
+        // Reap idle per-session hosts (and an idle shared host if the user
+        // switched to per-session mode at runtime) so no utility process leaks.
+        if ((host.perSession || this.mode === 'per-session') && host.activeCount === 0 && host.pendingConsoleQueries === 0) {
+            if (this.sharedHost === host) {
+                this.sharedHost = null
+            }
             host.terminate()
         }
     }
@@ -345,15 +559,19 @@ export class PTYManager {
         }
 
         host.pendingConsoleQueries++
-        const pids = await runConsoleListProbe(pid, () => utilityProcess.fork(
-            path.join(__dirname, 'consoleListAgent.js'),
-            [agentPath, String(pid)],
-            { serviceName: 'tabby-console-list' },
-        ))
-        host.pendingConsoleQueries--
+        let pids: number[] = []
+        try {
+            pids = await runConsoleListProbe(pid, () => utilityProcess.fork(
+                path.join(__dirname, 'consoleListAgent.js'),
+                [agentPath, String(pid)],
+                { serviceName: 'tabby-console-list' },
+            ))
+        } finally {
+            host.pendingConsoleQueries--
+        }
         host.send({ t: 'console-process-list-result', reqId, pids })
-        if (this.mode === 'per-session' && host.activeCount === 0 && host.pendingConsoleQueries === 0) {
-            setTimeout(() => this.maybeReap(host), 100)
+        if ((host.perSession || this.mode === 'per-session') && host.activeCount === 0 && host.pendingConsoleQueries === 0) {
+            setTimeout(() => this.maybeReap(host), 100).unref()
         }
     }
 

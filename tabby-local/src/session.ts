@@ -9,6 +9,11 @@ import { getEnvironment, substituteEnv } from './environment'
 
 const windowsDirectoryRegex = /([a-zA-Z]:\\[^\x00-\x1f\x7f:\[\]\?\"\<\>\|]+)/mi
 const msysPathRegex = /^\/(?:cygdrive\/)?([a-zA-Z])(?:\/(.*))?$/
+const UNC_PATH_RE = /^[\\/]{2}/
+
+function isUNCPath (p?: string|null): boolean {
+    return typeof p === 'string' && UNC_PATH_RE.test(p.trim())
+}
 
 /**
  * Git Bash / MSYS / Cygwin hand out POSIX-style drive paths — `/c/Users/me`
@@ -46,9 +51,13 @@ function mergeEnv (...envs) {
 export class Session extends BaseSession {
     private pty: PTYProxy|null = null
     private ptyClosed = false
+    private ptyExited = false
     private pauseAfterExit = false
     private destroying = false
     private guessedCWD: string|null = null
+    private lastProbedCWD: string|null = null
+    private cwdProbeGen = 0
+    private cwdProbeTimer: ReturnType<typeof setTimeout>|null = null
     private initialCWD: string|null = null
     private isWSL = false
     private exitWaiter: (() => void)|null = null
@@ -78,12 +87,45 @@ export class Session extends BaseSession {
         this.zone = injector.get(NgZone)
     }
 
-    async start (options: SessionOptions): Promise<void> {
+    private isWSLCommand (command?: string): boolean {
+        if (this.hostApp.platform !== Platform.Windows || !command) {
+            return false
+        }
+        const exe = command.toLowerCase()
+        return exe.endsWith('\\system32\\wsl.exe') || exe === 'wsl.exe' || exe.endsWith('\\system32\\bash.exe')
+    }
+
+    /**
+     * Synchronously claims an existing main-process PTY for a cross-window
+     * transfer before the source window detaches. Returns false if the PTY is
+     * already gone so the transfer can be aborted cleanly.
+     */
+    attachTransferred (id: string, options: Pick<SessionOptions, 'pauseAfterExit'> & { command?: string }, pendingOutput?: string): boolean {
+        const pty = this.ptyInterface.restoreSync?.(id) ?? null
+        if (!pty) {
+            return false
+        }
+        this.isWSL = this.isWSLCommand(options.command)
+        if (pendingOutput) {
+            this.restoreInitialDataBuffer(Buffer.from(pendingOutput, 'latin1'))
+        }
+        this.attachPTY(pty, options)
+        return true
+    }
+
+    async start (options: SessionOptions, pendingOutput?: string): Promise<void> {
         let pty: PTYProxy|null = null
+        this.isWSL = this.isWSLCommand(options.command)
 
         if (options.restoreFromPTYID) {
-            pty = await this.ptyInterface.restore(options.restoreFromPTYID)
+            const restoreId = options.restoreFromPTYID
             options.restoreFromPTYID = null
+            // Prefer synchronous restoreSync so attachPTY() subscribes to
+            // pty:<id>:data on the same tick before ptyHost's reset-in-flight
+            // flushes buffered output.
+            pty = this.ptyInterface.restoreSync
+                ? this.ptyInterface.restoreSync(restoreId)
+                : await this.ptyInterface.restore(restoreId)
             if (this.destroying) {
                 if (pty) {
                     if (!this.keepPTYAlive) {
@@ -92,6 +134,9 @@ export class Session extends BaseSession {
                     pty.unsubscribeAll()
                 }
                 return
+            }
+            if (pty && pendingOutput) {
+                this.restoreInitialDataBuffer(Buffer.from(pendingOutput, 'latin1'))
             }
         }
 
@@ -131,15 +176,18 @@ export class Session extends BaseSession {
 
             // eslint-disable-next-line @typescript-eslint/prefer-nullish-coalescing
             let cwd = options.cwd || process.env.HOME
+            if (isUNCPath(cwd)) {
+                cwd = process.env.USERPROFILE ?? process.env.HOME
+            }
 
-            // WSL launchers (system32 wsl.exe / bash.exe) never inherit the
-            // Windows working directory — the distro always starts in the
-            // default user's home. Forward the requested directory explicitly
-            // via `--cd`, which accepts both Linux and Windows paths.
+            // WSL launchers (`wsl.exe`) never inherit the Windows working
+            // directory — forward the requested directory explicitly via `--cd`.
+            // Legacy `bash.exe` does NOT accept `--cd`, so only pass it to wsl.exe.
             let wslCdArgs: string[] = []
-            if (this.hostApp.platform === Platform.Windows && options.cwd) {
+            if (this.hostApp.platform === Platform.Windows && options.cwd && !isUNCPath(options.cwd)) {
                 const exe = options.command.toLowerCase()
-                if (exe.endsWith('\\system32\\wsl.exe') || exe === 'wsl.exe' || exe.endsWith('\\system32\\bash.exe')) {
+                const isWslExe = exe.endsWith('\\system32\\wsl.exe') || exe === 'wsl.exe'
+                if (isWslExe) {
                     this.isWSL = true
                     wslCdArgs = ['--cd', options.cwd]
                     if (!fsSync.existsSync(options.cwd)) {
@@ -183,9 +231,16 @@ export class Session extends BaseSession {
                 return
             }
 
-            this.guessedCWD = cwd ?? null
+            // Record startup CWD as initialCWD fallback only — keep guessedCWD
+            // reserved for live prompt updates so it does not shadow the real
+            // OS-reported pty.getWorkingDirectory().
+            this.initialCWD = cwd ?? null
         }
 
+        this.attachPTY(pty, options)
+    }
+
+    private attachPTY (pty: PTYProxy, options: Pick<SessionOptions, 'pauseAfterExit'>): void {
         this.pty = pty
 
         // The true-PID probe runs in the Electron proxy's own forked zone, but
@@ -195,19 +250,23 @@ export class Session extends BaseSession {
         // cross-window drop restores this session). Resolve CWD outside the zone.
         const runningPty = pty
         this.zone.runOutsideAngular(() => {
-            runningPty.getTruePID().then(async () => {
+            void runningPty.getTruePID().then(async () => {
                 this.initialCWD = await this.getWorkingDirectory()
-            })
+            }).catch(() => undefined)
         })
 
         this.open = true
 
         this.pty.subscribe('data', (array: Uint8Array) => {
-            this.pty!.ackData(array.length)
+            const byteLength = array.length
             const data = Buffer.from(array)
-            this.emitOutput(data)
-            if (this.hostApp.platform === Platform.Windows) {
-                this.guessWindowsCWD(data.toString())
+            try {
+                this.emitOutput(data)
+                if (this.hostApp.platform === Platform.Windows) {
+                    this.guessWindowsCWD(data.toString())
+                }
+            } finally {
+                this.deferAck(() => this.pty?.ackData(byteLength))
             }
         })
 
@@ -216,6 +275,7 @@ export class Session extends BaseSession {
             if (this.ptyClosed) {
                 return
             }
+            this.ptyExited = true
             this.ptyClosed = true
             this.exitWaiter?.()
             if (this.destroying) {
@@ -231,6 +291,8 @@ export class Session extends BaseSession {
         // Windows node-pty reports socket closure as 'exit' and may never send
         // 'close'. On POSIX the PTY can still be draining after the child exits.
         this.pty.subscribe('exit', () => {
+            this.ptyExited = true
+            this.exitWaiter?.()
             if (this.hostApp.platform === Platform.Windows) {
                 onClosed()
             } else if (!this.pauseAfterExit && this.open) {
@@ -238,8 +300,6 @@ export class Session extends BaseSession {
             }
         })
         this.pty.subscribe('close', onClosed)
-
-        this.destroyed$.subscribe(() => this.pty!.unsubscribeAll())
     }
 
     getID (): string|null {
@@ -268,6 +328,10 @@ export class Session extends BaseSession {
             return
         }
         this.destroying = true
+        if (this.cwdProbeTimer) {
+            clearTimeout(this.cwdProbeTimer)
+            this.cwdProbeTimer = null
+        }
         if (this.keepPTYAlive) {
             // Detach without killing the live PTY: drop our listeners/subjects
             // so the shell keeps running in the main process for the new window.
@@ -305,14 +369,20 @@ export class Session extends BaseSession {
             } catch { /* ignore */ }
             await exited
         }
-        // BaseSession invokes gracefullyKillProcess(), including the Windows
-        // fallback when the shell did not exit within the grace period.
+        // If the PTY has already exited, unsubscribe synchronously before the
+        // async super.destroy(); otherwise keep listeners attached through
+        // gracefullyKillProcess() so exitWaiter receives POSIX exit/close
+        // immediately without stalling 500ms.
+        if (this.ptyClosed || this.ptyExited) {
+            this.pty?.unsubscribeAll()
+        }
         await super.destroy()
         try {
-            if (this.hostApp.platform !== Platform.Windows && this.pty && !this.ptyClosed) {
+            if (this.hostApp.platform !== Platform.Windows && this.pty && !this.ptyClosed && !this.ptyExited) {
                 this.pty.kill()
             }
         } catch { /* ignore */ }
+        this.pty?.unsubscribeAll()
         this.pty = null
     }
 
@@ -321,24 +391,54 @@ export class Session extends BaseSession {
     }
 
     async gracefullyKillProcess (): Promise<void> {
-        if (!this.pty || this.ptyClosed) {
+        if (!this.pty || this.ptyClosed || this.ptyExited) {
             return
         }
         if (this.hostApp.platform === Platform.Windows) {
             this.kill()
         } else {
             await new Promise<void>((resolve) => {
-                this.kill('SIGTERM')
-                setTimeout(async () => {
+                let settled = false
+                let timer: ReturnType<typeof setTimeout>|null = null
+                const isDone = (): boolean => this.ptyClosed || this.ptyExited
+                const finish = () => {
+                    if (settled) {
+                        return
+                    }
+                    settled = true
+                    if (timer) {
+                        clearTimeout(timer)
+                        timer = null
+                    }
+                    if (this.exitWaiter === finish) {
+                        this.exitWaiter = null
+                    }
+                    resolve()
+                }
+                timer = setTimeout(async () => {
+                    timer = null
                     try {
-                        process.kill(await this.pty!.getPID(), 0)
+                        if (isDone() || !this.pty) {
+                            finish()
+                            return
+                        }
+                        const pid = await this.pty.getPID()
+                        // On POSIX, process.kill(0, 0) signals our own process
+                        // group and always succeeds; only probe valid child PIDs.
+                        if (!pid || pid <= 0 || isDone()) {
+                            finish()
+                            return
+                        }
+                        process.kill(pid, 0)
                         // still alive
                         this.kill('SIGKILL')
-                        resolve()
+                        finish()
                     } catch {
-                        resolve()
+                        finish()
                     }
                 }, 500)
+                this.exitWaiter = finish
+                this.kill('SIGTERM')
             })
         }
     }
@@ -349,7 +449,8 @@ export class Session extends BaseSession {
      * hit the native PID probe.
      */
     override getCachedWorkingDirectory (): string|null {
-        return this.expandHome(super.getCachedWorkingDirectory() ?? this.guessedCWD ?? this.initialCWD)
+        const cwd = this.expandHome(super.getCachedWorkingDirectory() ?? this.guessedCWD ?? this.initialCWD)
+        return isUNCPath(cwd) ? null : cwd
     }
 
     /**
@@ -376,13 +477,13 @@ export class Session extends BaseSession {
     }
 
     async getWorkingDirectory (): Promise<string|null> {
-        if (this.reportedCWD) {
-            return this.reportedCWD
+        if (this.reportedCWD && !isUNCPath(this.reportedCWD)) {
+            return this.expandHome(this.reportedCWD)
         }
         // bash-like shells embed the current directory in their window title
         // (OSC 0/2). Unix-style results can't be validated from the Windows
         // side, so hand them out as-is.
-        if (this.titleCWD && (this.isWSL || /^[~/]/.test(this.titleCWD))) {
+        if (this.titleCWD && !isUNCPath(this.titleCWD) && (this.isWSL || /^[~/]/.test(this.titleCWD))) {
             return this.expandHome(this.titleCWD)
         }
         if (this.isWSL) {
@@ -402,8 +503,11 @@ export class Session extends BaseSession {
             this.logger.debug('Could not read working directory:', exc)
         }
 
+        if (isUNCPath(cwd)) {
+            cwd = null
+        }
         try {
-            cwd = await fs.realpath(cwd)
+            cwd = cwd ? await fs.realpath(cwd) : null
         } catch {}
 
         if (this.hostApp.platform === Platform.Windows) {
@@ -412,15 +516,21 @@ export class Session extends BaseSession {
             }
             // Some shells (cmd.exe) never update the process CWD, so
             // pty.getWorkingDirectory() always returns the startup value.
-            // When a prompt/title-derived path differs from the pty value,
-            // prefer it as the more accurate source.
+            // Only prefer a prompt/title-derived path when it actually exists
+            // on disk so a spurious title never clobbers a valid PTY CWD.
             const derived = this.guessedCWD ?? this.titleCWD
-            if (derived && derived !== cwd) {
-                cwd = derived
+            if (derived && !isUNCPath(derived) && derived !== cwd) {
+                try {
+                    await fs.access(derived)
+                    cwd = derived
+                } catch { /* keep pty CWD */ }
             }
         }
 
-        cwd = cwd ?? this.guessedCWD ?? this.titleCWD ?? null
+        cwd = cwd ?? this.guessedCWD ?? this.titleCWD ?? this.initialCWD ?? null
+        if (!cwd || isUNCPath(cwd)) {
+            return null
+        }
 
         try {
             await fs.access(cwd)
@@ -432,17 +542,38 @@ export class Session extends BaseSession {
 
     private guessWindowsCWD (data: string) {
         const match = windowsDirectoryRegex.exec(data)
-        if (match) {
-            // Only accept paths that actually resolve to a directory, so shell
-            // banners (e.g. `C:\...\bash.exe` from Git Bash/WSL startup), URLs
-            // and other non-path text never pollute guessedCWD.
-            try {
-                if (fsSync.statSync(match[0]).isDirectory()) {
-                    this.guessedCWD = match[0]
-                }
-            } catch {
-                // not a real directory on disk — ignore
-            }
+        if (!match) {
+            return
         }
+        const candidate = match[0]
+        if (candidate === this.lastProbedCWD) {
+            return
+        }
+        this.lastProbedCWD = candidate
+        const gen = ++this.cwdProbeGen
+        if (this.cwdProbeTimer) {
+            clearTimeout(this.cwdProbeTimer)
+        }
+        // Coalesce bursty output and discard stale stat completions so slow or
+        // network filesystems neither flood fs.stat() nor overwrite newer CWDs.
+        this.cwdProbeTimer = setTimeout(() => {
+            this.cwdProbeTimer = null
+            if (this.destroying || gen !== this.cwdProbeGen) {
+                return
+            }
+            void fs.stat(candidate).then(stat => {
+                if (!this.destroying && gen === this.cwdProbeGen) {
+                    if (stat.isDirectory()) {
+                        this.guessedCWD = candidate
+                    } else if (this.lastProbedCWD === candidate) {
+                        this.lastProbedCWD = null
+                    }
+                }
+            }).catch(() => {
+                if (this.lastProbedCWD === candidate) {
+                    this.lastProbedCWD = null
+                }
+            })
+        }, 100)
     }
 }

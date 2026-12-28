@@ -15,6 +15,8 @@ export type PTYHostCommand =
     | { t: 'write', id: string, data: Uint8Array }
     | { t: 'resize', id: string, cols: number, rows: number }
     | { t: 'ack', id: string, length: number }
+    | { t: 'reset-in-flight', id: string }
+    | { t: 'pause-delivery', id: string, paused: boolean }
     | { t: 'kill', id: string, signal?: string }
     /** Answer to a `console-process-list` query from the host. */
     | { t: 'console-process-list-result', reqId: number, pids: number[] }

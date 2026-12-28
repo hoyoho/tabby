@@ -75,4 +75,5 @@ export abstract class PTYProxy {
 export abstract class PTYInterface {
     abstract spawn (...options: any[]): Promise<PTYProxy>
     abstract restore (id: string): Promise<PTYProxy|null>
+    restoreSync? (id: string): PTYProxy|null
 }

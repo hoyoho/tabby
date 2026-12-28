@@ -33,20 +33,40 @@ if (process.platform === 'win32') {
 
 class PTYDataQueue {
     private decoder = new UTF8Splitter()
-    private output$ = new Subject<Buffer>()
+    private output$ = new Subject<void>()
     private sub: import('rxjs').Subscription|null = null
     private queue: DataQueue
+    private stopped = false
+    private deliveryPaused = false
 
     constructor (private pty: nodePTY.IPty, private onData: (data: Buffer) => void) {
         this.queue = new DataQueue(data => {
             const validChunk = this.decoder.write(data)
-            this.onData(validChunk)
-            this.output$.next(validChunk)
+            if (validChunk.length) {
+                this.onData(validChunk)
+            }
+            if (data.length) {
+                this.output$.next()
+            }
         }, {
-            pause: () => this.pty.pause(),
-            resume: () => this.pty.resume(),
+            pause: () => {
+                if (!this.stopped) {
+                    try { this.pty.pause() } catch { /* pty may have exited */ }
+                }
+            },
+            resume: () => {
+                if (!this.stopped) {
+                    try { this.pty.resume() } catch { /* pty may have exited */ }
+                }
+            },
         })
         this.sub = this.output$.pipe(debounceTime(500)).subscribe(() => {
+            // Do not flush trailing UTF-8 bytes while backpressure is still
+            // holding buffered chunks in the queue — doing so would split a
+            // valid multibyte sequence across a 100 KiB chunk boundary.
+            if (this.stopped || this.deliveryPaused || this.queue.hasBufferedData()) {
+                return
+            }
             const remainder = this.decoder.flush()
             if (remainder.length) {
                 this.onData(remainder)
@@ -62,15 +82,47 @@ class PTYDataQueue {
         this.queue.ack(length)
     }
 
+    resetInFlight () {
+        this.deliveryPaused = false
+        this.queue.resumeDelivery()
+        this.output$.next()
+    }
+
+    setDeliveryPaused (paused: boolean) {
+        this.deliveryPaused = paused
+        this.queue.setDeliveryPaused(paused)
+        if (!paused) {
+            this.output$.next()
+        }
+    }
+
+    isDeliveryPaused (): boolean {
+        return this.deliveryPaused
+    }
+
+    flush () {
+        if (this.stopped || this.deliveryPaused) {
+            return
+        }
+        this.queue.flush()
+        const remainder = this.decoder.flush()
+        if (remainder.length) {
+            this.onData(remainder)
+        }
+    }
+
     /**
      * Tears the queue down before the PTY is killed: no more pump reads (pauses
      * are dropped), no more produces/flushes against a closing ConPTY, and no
      * late debounce delivery after teardown.
      */
     stop () {
+        this.stopped = true
+        this.deliveryPaused = false
         this.queue.stop()
         this.sub?.unsubscribe()
         this.sub = null
+        this.output$.complete()
     }
 }
 
@@ -80,24 +132,58 @@ class HostedPTY {
     private outputQueue: PTYDataQueue
     private pidReporter: PTYPidReporter
     exited = false
+    private closeReceived = false
     private killing = false
+    private disposed = false
+    private pendingDispose = false
+    private pendingTerminalEvents: { event: string, args: any[] }[] = []
+    private disposeTimer: ReturnType<typeof setTimeout>|null = null
+    private disposeDeadline = Infinity
 
-    constructor (private id: string, ...args: any[]) {
+    constructor (private id: string, private onDispose: () => void, ...args: any[]) {
         this.pty = (nodePTY as any).spawn(...args)
         this.pidReporter = observePTYPid(this.pty as any, pid => {
             send({ t: 'spawned', id: this.id, pid })
         })
 
+        this.outputQueue = new PTYDataQueue(this.pty, data => {
+            this.emitEvent('data', data)
+        })
+
         for (const key of ['close', 'exit']) {
             (this.pty as any).on(key, (...eventArgs: any[]) => {
                 this.pidReporter.finalize()
+                if (key === 'close') {
+                    this.closeReceived = true
+                }
+                if (!this.killing && this.outputQueue.isDeliveryPaused()) {
+                    // Hold exit/close inside ptyHost alongside the buffered tail
+                    // output so reset-in-flight flushes data BEFORE exit/close
+                    // on the same ordered IPC stream when the target attaches.
+                    this.pendingTerminalEvents.push({ event: key, args: eventArgs })
+                    if (key === 'close') {
+                        this.pendingDispose = true
+                        this.scheduleDispose(15_000, false, true)
+                    } else {
+                        this.scheduleDispose(process.platform === 'win32' ? 0 : 1000, process.platform !== 'win32')
+                    }
+                    return
+                }
+                // Drain any buffered output synchronously before signaling
+                // exit/close so trailing chunks are neither truncated nor
+                // delivered after the renderer has already torn the tab down.
+                this.outputQueue.flush()
                 this.emitEvent(key, ...eventArgs)
+                if (key === 'close') {
+                    this.dispose()
+                } else {
+                    // Windows node-pty may emit 'exit' without ever emitting 'close'.
+                    // Defer briefly on POSIX so any final draining chunks flush first,
+                    // emitting 'close' on timeout if node-pty never delivers one.
+                    this.scheduleDispose(process.platform === 'win32' ? 0 : 1000, process.platform !== 'win32')
+                }
             })
         }
-
-        this.outputQueue = new PTYDataQueue(this.pty, data => {
-            setImmediate(() => this.emitEvent('data', data))
-        })
 
         this.pty.onData(data => {
             this.pidReporter.tryReport()
@@ -141,6 +227,30 @@ class HostedPTY {
         this.outputQueue.ack(length)
     }
 
+    resetInFlight (): void {
+        this.outputQueue.resetInFlight()
+        if (this.pendingTerminalEvents.length) {
+            this.outputQueue.flush()
+            const pending = this.pendingTerminalEvents
+            this.pendingTerminalEvents = []
+            for (const item of pending) {
+                this.emitEvent(item.event, ...item.args)
+            }
+        }
+        if (this.pendingDispose) {
+            this.pendingDispose = false
+            this.outputQueue.flush()
+            this.dispose()
+        }
+    }
+
+    setDeliveryPaused (paused: boolean): void {
+        if (this.exited || this.killing || this.disposed) {
+            return
+        }
+        this.outputQueue.setDeliveryPaused(paused)
+    }
+
     /**
      * Tears the PTY down in a way that minimises the native ConPTY close/monitor
      * race: stop the output pump first, mark the PTY as killing so no late
@@ -149,17 +259,95 @@ class HostedPTY {
      * is a no-op. A crash here is contained to this utility process.
      */
     kill (signal?: string): void {
-        if (this.exited || this.killing) {
+        if (this.pendingDispose || this.pendingTerminalEvents.length) {
+            this.pendingDispose = false
+            this.pendingTerminalEvents = []
+            this.emitEvent('close')
+            this.dispose()
+            return
+        }
+        if (this.exited) {
+            return
+        }
+        if (this.killing) {
+            // Allow follow-up escalation signals (e.g. SIGKILL after SIGTERM).
+            if (signal) {
+                try {
+                    this.pty.kill(signal)
+                } catch { /* already gone */ }
+            }
             return
         }
         this.killing = true
         this.outputQueue.stop()
         try {
             this.pty.kill(signal)
+            // Fallback in case the child ignores the signal and never emits
+            // exit/close — prevents per-session hosts from lingering forever.
+            this.scheduleDispose(5000, true)
         } catch {
-            // The ConPTY may already be closing on its exit worker — nothing to
-            // do on our side, the native layer owns the handle now.
+            // The ConPTY may already be closing or kill failed; release our
+            // bookkeeping so the host is not wedged waiting for an exit event.
+            this.emitEvent('close')
+            this.dispose()
         }
+    }
+
+    private scheduleDispose (delayMs: number, emitCloseOnTimeout = false, forceDispose = false): void {
+        if (this.disposed) {
+            return
+        }
+        const deadline = Date.now() + delayMs
+        // Replace an existing timer when the new deadline is earlier, OR when
+        // upgrading from a short exit-drain timer to a forced abandonment timer
+        // after `close` has already been received while delivery is paused.
+        if (this.disposeTimer) {
+            if (!forceDispose && deadline >= this.disposeDeadline) {
+                return
+            }
+            clearTimeout(this.disposeTimer)
+            this.disposeTimer = null
+        }
+        this.disposeDeadline = deadline
+        this.disposeTimer = setTimeout(() => {
+            this.disposeTimer = null
+            this.disposeDeadline = Infinity
+            if (emitCloseOnTimeout && !this.disposed && !this.closeReceived) {
+                if (process.platform !== 'win32' && !this.exited) {
+                    try { this.pty.kill('SIGKILL') } catch { /* already gone */ }
+                }
+                this.closeReceived = true
+                if (this.outputQueue.isDeliveryPaused() && !forceDispose) {
+                    this.pendingTerminalEvents.push({ event: 'close', args: [] })
+                } else {
+                    this.emitEvent('close')
+                }
+            }
+            if (!forceDispose && this.outputQueue.isDeliveryPaused()) {
+                this.pendingDispose = true
+                this.scheduleDispose(15_000, false, true)
+                return
+            }
+            if (forceDispose && this.pendingTerminalEvents.length) {
+                this.pendingTerminalEvents = []
+                this.emitEvent('close')
+            }
+            this.dispose()
+        }, delayMs)
+        this.disposeTimer.unref()
+    }
+
+    private dispose (): void {
+        if (this.disposed) {
+            return
+        }
+        this.disposed = true
+        if (this.disposeTimer) {
+            clearTimeout(this.disposeTimer)
+            this.disposeTimer = null
+        }
+        this.outputQueue.stop()
+        this.onDispose()
     }
 
     private emitEvent (event: string, ...args: any[]): void {
@@ -174,7 +362,7 @@ port.on('message', (event: { data: PTYHostCommand }) => {
     switch (command.t) {
         case 'spawn':
             try {
-                ptys.set(command.id, new HostedPTY(command.id, ...command.args))
+                ptys.set(command.id, new HostedPTY(command.id, () => ptys.delete(command.id), ...command.args))
             } catch (err) {
                 send({ t: 'error', id: command.id, message: err instanceof Error ? err.message : String(err) })
             }
@@ -187,6 +375,12 @@ port.on('message', (event: { data: PTYHostCommand }) => {
             break
         case 'ack':
             ptys.get(command.id)?.ackData(command.length)
+            break
+        case 'reset-in-flight':
+            ptys.get(command.id)?.resetInFlight()
+            break
+        case 'pause-delivery':
+            ptys.get(command.id)?.setDeliveryPaused(command.paused)
             break
         case 'kill':
             ptys.get(command.id)?.kill(command.signal)
