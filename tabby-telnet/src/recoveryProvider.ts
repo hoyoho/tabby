@@ -20,6 +20,8 @@ export class RecoveryProvider extends TabRecoveryProvider<TelnetTabComponent> {
                 savedState: recoveryToken.savedState,
                 terminalModes: recoveryToken.terminalModes,
                 restoreSocketId: (recoveryToken as any).socketId || null,
+                pendingOutput: recoveryToken.pendingOutput,
+                telnetState: (recoveryToken as any).telnetState,
             },
         }
     }

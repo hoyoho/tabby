@@ -20,6 +20,7 @@ export class RecoveryProvider extends TabRecoveryProvider<SerialTabComponent> {
                 savedState: recoveryToken.savedState,
                 terminalModes: recoveryToken.terminalModes,
                 restorePortId: recoveryToken.portId ?? null,
+                pendingOutput: recoveryToken.pendingOutput,
             },
         }
     }

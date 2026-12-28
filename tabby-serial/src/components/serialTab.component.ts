@@ -16,9 +16,11 @@ import { SerialSession, SerialProfile } from '../api'
 export class SerialTabComponent extends ConnectableTerminalTabComponent<SerialProfile> {
     enableToolbar = false
     session: SerialSession|null = null
+    private transferredSessionAttached = false
 
     /** Set by the recovery provider when re-attaching a live serial port. */
     @Input() restorePortId?: string|null
+    @Input() pendingOutput?: string
 
     ngOnInit () {
         this.subscribeUntilDestroyed(this.hotkeys.hotkey$, hotkey => {
@@ -45,7 +47,35 @@ export class SerialTabComponent extends ConnectableTerminalTabComponent<SerialPr
         })
     }
 
+    override attachForTransfer (): boolean {
+        if (!this.restorePortId) {
+            return true
+        }
+        const session = new SerialSession(this.injector, this.profile)
+        if (!session.attachTransferred(this.restorePortId, this.pendingOutput)) {
+            return false
+        }
+        this.setSession(session)
+        this.transferredSessionAttached = true
+        this.restorePortId = null
+        this.pendingOutput = undefined
+        return true
+    }
+
+    override async reconnect (isAutoReconnect = false): Promise<void> {
+        this.transferredSessionAttached = false
+        return super.reconnect(isAutoReconnect)
+    }
+
     async initializeSession () {
+        if (this.transferredSessionAttached) {
+            this.transferredSessionAttached = false
+            if (this.session?.open) {
+                super.initializeSession()
+                this.session.resize(this.size.columns, this.size.rows)
+            }
+            return
+        }
         super.initializeSession()
 
         const session = new SerialSession(this.injector, this.profile)
@@ -54,22 +84,36 @@ export class SerialTabComponent extends ConnectableTerminalTabComponent<SerialPr
         this.startSpinner(this.translate.instant(_('Connecting')))
 
         try {
-            await this.session!.start(this.restorePortId ? { restoreFromPortID: this.restorePortId } : undefined)
+            const restorePortId = this.restorePortId
+            const pendingOutput = this.pendingOutput
             this.restorePortId = null
+            this.pendingOutput = undefined
+            await session.start(restorePortId ? {
+                restoreFromPortID: restorePortId,
+                pendingOutput,
+            } : undefined)
             this.stopSpinner()
+            if (this.isTerminating) {
+                void session.destroy()
+                return
+            }
             session.emitServiceMessage(this.translate.instant(_('Port opened')))
         } catch (e) {
             this.stopSpinner()
-            this.write(colors.black.bgRed(' X ') + ' ' + colors.red(e.message) + '\r\n')
+            if (!this.isTerminating) {
+                this.write(colors.black.bgRed(' X ') + ' ' + colors.red(e.message) + '\r\n')
+            }
             return
         }
-        this.session!.resize(this.size.columns, this.size.rows)
+        this.session?.resize(this.size.columns, this.size.rows)
     }
 
     protected attachSessionHandlers () {
         this.attachSessionHandler(this.session!.serviceMessage$, msg => {
             this.write(`\r\n${colors.black.bgWhite(' Serial ')} ${msg}\r\n`)
-            this.session?.resize(this.size.columns, this.size.rows)
+            if (this.frontendIsReady) {
+                this.session?.resize(this.size.columns, this.size.rows)
+            }
         })
         super.attachSessionHandlers()
     }
@@ -78,9 +122,8 @@ export class SerialTabComponent extends ConnectableTerminalTabComponent<SerialPr
         if (this.frontend) {
             // Session was closed abruptly
             this.write('\r\n' + colors.black.bgWhite(' SERIAL ') + ` session closed\r\n`)
-
-            super.onSessionDestroyed()
         }
+        super.onSessionDestroyed()
     }
 
     override async getRecoveryToken (options?: GetRecoveryTokenOptions): Promise<any> {
@@ -89,6 +132,7 @@ export class SerialTabComponent extends ConnectableTerminalTabComponent<SerialPr
             token.savedState = this.savedState
             if (options.includeTerminalModes) {
                 token.terminalModes = this.terminalModes
+                token.pendingOutput = this.session?.snapshotInitialDataBuffer().toString('latin1') ?? this.pendingOutput
             }
         }
         return {

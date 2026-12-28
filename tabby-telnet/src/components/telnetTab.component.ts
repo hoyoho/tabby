@@ -3,7 +3,7 @@ import colors from 'ansi-colors'
 import { Component, Input } from '@angular/core'
 import { GetRecoveryTokenOptions } from 'tabby-core'
 import { BaseTerminalTabComponent, ConnectableTerminalTabComponent } from 'tabby-terminal'
-import { TelnetProfile, TelnetSession } from '../session'
+import { TelnetProfile, TelnetProtocolState, TelnetSession } from '../session'
 
 
 /** @hidden */
@@ -15,9 +15,12 @@ import { TelnetProfile, TelnetSession } from '../session'
 })
 export class TelnetTabComponent extends ConnectableTerminalTabComponent<TelnetProfile> {
     session: TelnetSession|null = null
+    private transferredSessionAttached = false
 
     /** Set by the recovery provider when re-attaching a live telnet connection. */
     @Input() restoreSocketId?: string|null
+    @Input() pendingOutput?: string
+    @Input() telnetState?: TelnetProtocolState
 
     ngOnInit (): void {
         this.subscribeUntilDestroyed(this.hotkeys.hotkey$, hotkey => {
@@ -33,12 +36,46 @@ export class TelnetTabComponent extends ConnectableTerminalTabComponent<TelnetPr
         if (this.frontend) {
             // Session was closed abruptly
             this.write('\r\n' + colors.black.bgWhite(' TELNET ') + ` ${this.session?.profile.options.host}: session closed\r\n`)
-
-            super.onSessionDestroyed()
         }
+        super.onSessionDestroyed()
+    }
+
+    override attachForTransfer (): boolean {
+        if (!this.restoreSocketId) {
+            return true
+        }
+        const session = new TelnetSession(this.injector, this.profile)
+        if (!session.attachTransferred(this.restoreSocketId, this.pendingOutput, this.telnetState)) {
+            return false
+        }
+        this.setSession(session)
+        this.attachSessionHandler(session.serviceMessage$, msg => {
+            this.write(`\r${colors.black.bgWhite(' Telnet ')} ${msg}\r\n`)
+            if (this.frontendIsReady) {
+                session.resize(this.size.columns, this.size.rows)
+            }
+        })
+        this.transferredSessionAttached = true
+        this.restoreSocketId = null
+        this.pendingOutput = undefined
+        this.telnetState = undefined
+        return true
+    }
+
+    override async reconnect (isAutoReconnect = false): Promise<void> {
+        this.transferredSessionAttached = false
+        return super.reconnect(isAutoReconnect)
     }
 
     async initializeSession (): Promise<void> {
+        if (this.transferredSessionAttached) {
+            this.transferredSessionAttached = false
+            if (this.session?.open) {
+                await super.initializeSession()
+                this.session.resize(this.size.columns, this.size.rows)
+            }
+            return
+        }
         await super.initializeSession()
 
         const session = new TelnetSession(this.injector, this.profile)
@@ -53,12 +90,27 @@ export class TelnetTabComponent extends ConnectableTerminalTabComponent<TelnetPr
             })
 
             try {
-                await session.start(this.restoreSocketId ? { restoreFromSocketID: this.restoreSocketId } : undefined)
+                const restoreSocketId = this.restoreSocketId
+                const pendingOutput = this.pendingOutput
+                const telnetState = this.telnetState
                 this.restoreSocketId = null
+                this.pendingOutput = undefined
+                this.telnetState = undefined
+                await session.start(restoreSocketId ? {
+                    restoreFromSocketID: restoreSocketId,
+                    pendingOutput,
+                    telnetState,
+                } : undefined)
                 this.stopSpinner()
+                if (this.isTerminating) {
+                    void session.destroy()
+                    return
+                }
             } catch (e) {
                 this.stopSpinner()
-                this.write(colors.black.bgRed(' X ') + ' ' + colors.red(e.message) + '\r\n')
+                if (!this.isTerminating) {
+                    this.write(colors.black.bgRed(' X ') + ' ' + colors.red(e.message) + '\r\n')
+                }
                 return
             }
         } catch (e) {
@@ -72,11 +124,13 @@ export class TelnetTabComponent extends ConnectableTerminalTabComponent<TelnetPr
             token.savedState = this.savedState
             if (options.includeTerminalModes) {
                 token.terminalModes = this.terminalModes
+                token.pendingOutput = this.session?.snapshotInitialDataBuffer().toString('latin1') ?? this.pendingOutput
             }
         }
         return {
             ...token,
             socketId: options?.includeState ? this.session?.getID() ?? this.restoreSocketId ?? null : null,
+            telnetState: options?.includeState ? this.session?.getTelnetState() ?? this.telnetState : undefined,
         }
     }
 
