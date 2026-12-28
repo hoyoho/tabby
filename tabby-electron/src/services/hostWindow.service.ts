@@ -100,6 +100,14 @@ export class ElectronHostWindow extends HostWindowService {
         this.electron.ipcRenderer.send('window-close')
     }
 
+    override ackCloseRequest (): void {
+        this.electron.ipcRenderer.send('window-close-ack')
+    }
+
+    override cancelCloseRequest (): void {
+        this.electron.ipcRenderer.send('window-close-cancel')
+    }
+
     setBounds (bounds: Bounds): void {
         this.electron.ipcRenderer.send('window-set-bounds', bounds)
     }

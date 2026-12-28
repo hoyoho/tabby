@@ -45,7 +45,10 @@ async function bootstrap (bootstrapData: BootstrapData, allPlugins: PluginInfo[]
     }
 
     const pluginModules = await loadPlugins(plugins, (current, total) => {
-        (document.querySelector('.progress .bar') as HTMLElement).style.width = `${100 * current / total}%` // eslint-disable-line
+        const bar = document.querySelector('.progress .bar') as HTMLElement|null
+        if (bar) {
+            bar.style.width = `${100 * current / total}%`
+        }
     })
 
     const module = getRootModule(pluginModules)

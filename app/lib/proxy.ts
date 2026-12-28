@@ -21,6 +21,13 @@ export interface ProxyTestResult {
 
 /** Latest proxy config, kept in sync by applyProxy() for the auth handler. */
 let activeProxy: ProxyConfig = {}
+const proxyAuthAttempts = new Map<string, number[]>()
+const MAX_PROXY_AUTH_ATTEMPTS = 3
+const PROXY_AUTH_WINDOW_MS = 10_000
+
+function normalizeHost (host: string): string {
+    return host.replace(/^\[|\]$/g, '').toLowerCase()
+}
 
 interface ProxyEndpoint {
     scheme: 'http'|'https'|'socks5'
@@ -111,6 +118,18 @@ export function registerProxyAuthHandler (): void {
         if (activeProxy.mode !== 'manual' || !activeProxy.username) {
             return
         }
+        const endpoint = resolveProxyEndpoint(activeProxy)
+        if (!endpoint || normalizeHost(endpoint.host) !== normalizeHost(authInfo.host) || endpoint.port !== authInfo.port) {
+            return
+        }
+        const now = Date.now()
+        const key = `${normalizeHost(authInfo.host)}:${authInfo.port}`
+        const recent = (proxyAuthAttempts.get(key) ?? []).filter(ts => now - ts < PROXY_AUTH_WINDOW_MS)
+        if (recent.length >= MAX_PROXY_AUTH_ATTEMPTS) {
+            return
+        }
+        recent.push(now)
+        proxyAuthAttempts.set(key, recent)
         event.preventDefault()
         callback(activeProxy.username, activeProxy.password ?? '')
     })
@@ -127,6 +146,7 @@ export function registerProxyAuthHandler (): void {
  */
 export async function applyProxy (configStore: { proxy?: ProxyConfig }|null|undefined): Promise<void> {
     activeProxy = configStore?.proxy ?? {}
+    proxyAuthAttempts.clear()
     const rules = buildProxyRules(activeProxy)
     try {
         if (rules) {
@@ -191,22 +211,57 @@ export async function testProxyConnection (configStore: { proxy?: ProxyConfig }|
         }
     }
     const started = Date.now()
-    const agent = endpoint
-        ? endpoint.scheme === 'socks5'
-            ? new SocksProxyAgent(endpoint.url)
-            : new HttpsProxyAgent(endpoint.url)
-        : undefined
     const ca = await getTrustedCertificates()
+    let agent: SocksProxyAgent|HttpsProxyAgent<string>|undefined = undefined
+    if (endpoint) {
+        try {
+            agent = endpoint.scheme === 'socks5'
+                ? new SocksProxyAgent(endpoint.url)
+                : new HttpsProxyAgent(endpoint.url, ca ? { ca } : undefined)
+        } catch (err) {
+            return {
+                ok: false,
+                ms: 0,
+                error: err instanceof Error ? err.message : String(err),
+            }
+        }
+    }
 
     return new Promise<ProxyTestResult>(resolve => {
+        let settled = false
+        const finish = (result: ProxyTestResult) => {
+            if (settled) {
+                return
+            }
+            settled = true
+            agent?.destroy()
+            resolve(result)
+        }
         const request = https.get(
             'https://registry.npmjs.com/-/ping',
             { agent, ca, timeout: 10000 },
             response => {
                 response.resume()
+                response.on('error', err => {
+                    const message = err instanceof Error ? err.message : String(err)
+                    finish({
+                        ok: false,
+                        ms: Date.now() - started,
+                        error: message,
+                    })
+                })
+                response.on('close', () => {
+                    if (!response.complete) {
+                        finish({
+                            ok: false,
+                            ms: Date.now() - started,
+                            error: 'Connection closed prematurely',
+                        })
+                    }
+                })
                 response.on('end', () => {
                     const status = response.statusCode ?? 0
-                    resolve({
+                    finish({
                         ok: status === 200,
                         ms: Date.now() - started,
                         status,
@@ -218,7 +273,7 @@ export async function testProxyConnection (configStore: { proxy?: ProxyConfig }|
         request.on('timeout', () => request.destroy(new Error('Connection timed out')))
         request.on('error', err => {
             const message = err instanceof Error ? err.message : String(err)
-            resolve({
+            finish({
                 ok: false,
                 ms: Date.now() - started,
                 error: message.includes('407') ? `${message} (proxy authentication failed - check username/password)` : message,

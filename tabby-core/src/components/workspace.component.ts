@@ -1,4 +1,4 @@
-import { AsyncSubject, Observable, Subject, Subscription, takeWhile } from 'rxjs'
+import { AsyncSubject, Observable, Subject, Subscription, takeUntil } from 'rxjs'
 import { Component, Injectable, HostBinding, ViewChild, ViewChildren, ViewContainerRef, EmbeddedViewRef, AfterViewInit, OnDestroy, Injector, NgZone, ElementRef, QueryList, ChangeDetectorRef } from '@angular/core'
 import { BaseTabComponent, BaseTabProcess, GetRecoveryTokenOptions } from './baseTab.component'
 import { TopLevelTab } from '../api/topLevelTab'
@@ -153,6 +153,9 @@ export class WorkspaceComponent extends TopLevelTab implements AfterViewInit, On
     private titleMutationObserver: MutationObserver|null = null
     private _overflowRefreshFrame = 0
     private layoutFrame = false
+    private layoutFrameId = 0
+    private pendingRafs = new Set<number>()
+    private pendingTimers = new Set<ReturnType<typeof setTimeout>>()
 
     /**
      * Height of the pane header strip, in pixels
@@ -162,6 +165,7 @@ export class WorkspaceComponent extends TopLevelTab implements AfterViewInit, On
     /** @hidden */
     focusedTab: SessionTab|null = null
     private viewRefs: Map<SessionTab, EmbeddedViewRef<any>> = new Map()
+    private tabCleanup = new Map<SessionTab, { abort: AbortController, detach$: Subject<void> }>()
 
     /**
      * Broadcast (focus-all) mode: while on, the foreground session of every
@@ -196,12 +200,14 @@ export class WorkspaceComponent extends TopLevelTab implements AfterViewInit, On
     @ViewChildren('paneTabScroll') private paneTabScrolls?: QueryList<ElementRef<HTMLElement>>
 
     /** @hidden Pane tab scroll positions (px) keyed by pane, restored after relayout. */
-    private readonly paneTabScrollLeft = new Map<Pane, number>()
+    private readonly paneTabScrollLeft = new WeakMap<Pane, number>()
     /** @hidden Panes whose tab strip overflows the header width (arrows shown). */
     private readonly paneTabsOverflowing = new Set<Pane>()
 
     /** @hidden The currently dragged pane-tab DOM element (live reorder source). */
     private draggedPaneTabEl: HTMLElement|null = null
+    /** @hidden Tracks whether live drag rearranged `.pane-tab` DOM nodes directly. */
+    private paneTabsDomTouched = false
     /**
      * @hidden Live-reorder session state.
      *
@@ -517,7 +523,7 @@ export class WorkspaceComponent extends TopLevelTab implements AfterViewInit, On
             if (this.isDestroyed) { return }
             this.updateTitle()
             this.layout()
-            setTimeout(() => {
+            this.scheduleTimer(() => {
                 if (this.hasFocus) {
                     // Re-assert the blinking cursor on each pane's foreground
                     // session only — NEVER focus() every session, that would
@@ -543,7 +549,9 @@ export class WorkspaceComponent extends TopLevelTab implements AfterViewInit, On
         this.setupTitleMutationObserver()
         // Re-measure tab-strip overflow whenever the set of scroll containers
         // changes (panes added/removed) or after their first paint.
-        this.paneTabScrolls?.changes.subscribe(() => this.schedulePaneTabOverflowUpdate())
+        if (this.paneTabScrolls) {
+            this.subscribeUntilDestroyed(this.paneTabScrolls.changes, () => this.schedulePaneTabOverflowUpdate())
+        }
         this.schedulePaneTabOverflowUpdate()
         this.initialized.next()
         this.initialized.complete()
@@ -566,11 +574,25 @@ export class WorkspaceComponent extends TopLevelTab implements AfterViewInit, On
     private setupTitleMutationObserver (): void {
         const host = this.hostElement()
         if (!host || typeof MutationObserver === 'undefined') { return }
-        this.titleMutationObserver = new MutationObserver(() => this.schedulePaneTabOverflowRefresh())
-        this.titleMutationObserver.observe(host, {
-            subtree: true,
-            characterData: true,
-            childList: true,
+        this.zone.runOutsideAngular(() => {
+            this.titleMutationObserver = new MutationObserver(mutations => {
+                // Ignore high-frequency xterm DOM updates; only refresh when a
+                // mutation touches a pane header or pane tab label.
+                const touchedHeader = mutations.some(m => {
+                    const el = m.target.nodeType === Node.ELEMENT_NODE
+                        ? m.target as Element
+                        : m.target.parentElement
+                    return !!el?.closest('.pane-header, .pane-tab')
+                })
+                if (touchedHeader) {
+                    this.schedulePaneTabOverflowRefresh()
+                }
+            })
+            this.titleMutationObserver.observe(host, {
+                subtree: true,
+                characterData: true,
+                childList: true,
+            })
         })
     }
 
@@ -604,12 +626,37 @@ export class WorkspaceComponent extends TopLevelTab implements AfterViewInit, On
         return (anchor.parentNode ?? anchor) as HTMLElement
     }
 
+    private scheduleRaf (fn: () => void): void {
+        if (this.isDestroyed) { return }
+        const id = requestAnimationFrame(() => {
+            this.pendingRafs.delete(id)
+            if (!this.isDestroyed) {
+                fn()
+            }
+        })
+        this.pendingRafs.add(id)
+    }
+
+    private scheduleTimer (fn: () => void, ms: number): void {
+        if (this.isDestroyed) { return }
+        const id = setTimeout(() => {
+            this.pendingTimers.delete(id)
+            if (!this.isDestroyed) {
+                fn()
+            }
+        }, ms)
+        this.pendingTimers.add(id)
+    }
+
     private scheduleLayout (): void {
-        if (this.layoutFrame) { return }
+        if (this.layoutFrame || this.isDestroyed) { return }
         this.layoutFrame = true
-        requestAnimationFrame(() => {
+        this.layoutFrameId = requestAnimationFrame(() => {
             this.layoutFrame = false
-            this.layout()
+            this.layoutFrameId = 0
+            if (!this.isDestroyed) {
+                this.layout()
+            }
         })
     }
 
@@ -648,6 +695,19 @@ export class WorkspaceComponent extends TopLevelTab implements AfterViewInit, On
             cancelAnimationFrame(this._overflowRefreshFrame)
             this._overflowRefreshFrame = 0
         }
+        if (this.layoutFrameId) {
+            cancelAnimationFrame(this.layoutFrameId)
+            this.layoutFrameId = 0
+            this.layoutFrame = false
+        }
+        for (const id of this.pendingRafs) {
+            cancelAnimationFrame(id)
+        }
+        this.pendingRafs.clear()
+        for (const id of this.pendingTimers) {
+            clearTimeout(id)
+        }
+        this.pendingTimers.clear()
         this.tabAdded.complete()
         this.tabRemoved.complete()
         this.focusChanged.complete()
@@ -882,12 +942,12 @@ export class WorkspaceComponent extends TopLevelTab implements AfterViewInit, On
      *  measures the tab mid-grow and would leave the final 160px tab
      *  half-hidden. */
     private scheduleScrollActivePaneTabIntoView (pane: Pane): void {
-        requestAnimationFrame(() => {
-            requestAnimationFrame(() => this.scrollActivePaneTabIntoView(pane))
+        this.scheduleRaf(() => {
+            this.scheduleRaf(() => this.scrollActivePaneTabIntoView(pane))
         })
         // The duplicated sub-tab animates width 0 -> 160px over 260ms; re-measure
         // after it settles so the whole chip lands in view.
-        window.setTimeout(() => this.scrollActivePaneTabIntoView(pane), 300)
+        this.scheduleTimer(() => this.scrollActivePaneTabIntoView(pane), 300)
     }
 
     /**
@@ -919,8 +979,8 @@ export class WorkspaceComponent extends TopLevelTab implements AfterViewInit, On
      * been committed to the DOM.
      */
     private schedulePaneTabOverflowUpdate (): void {
-        requestAnimationFrame(() => {
-            requestAnimationFrame(() => {
+        this.scheduleRaf(() => {
+            this.scheduleRaf(() => {
                 this.updatePaneTabOverflow()
                 // Also (re)evaluate per-tab title overflow so freshly rendered
                 // long titles are left-aligned instead of centre-clipped.
@@ -1005,6 +1065,9 @@ export class WorkspaceComponent extends TopLevelTab implements AfterViewInit, On
         if (parent instanceof SplitContainer) {
             this.focusAnyIn(parent.children[0])
         } else if (parent instanceof Pane) {
+            if (!parent.tabs.length) {
+                return
+            }
             this.focus(parent.tabs[parent.tabs.includes(parent.activeTab!) ? parent.tabs.indexOf(parent.activeTab!) : 0])
         } else {
             this.focus(parent)
@@ -1095,6 +1158,10 @@ export class WorkspaceComponent extends TopLevelTab implements AfterViewInit, On
         (event.currentTarget as HTMLElement).classList.remove('dragging')
         this.draggedPaneTabEl = null
         this.paneDrag.endNativeDrag(event)
+        if (this.paneTabsDomTouched) {
+            this.paneTabsDomTouched = false
+            this.reRenderPaneTabs()
+        }
     }
 
     /**
@@ -1255,6 +1322,7 @@ export class WorkspaceComponent extends TopLevelTab implements AfterViewInit, On
         const afterRemoval = Array.from(scrollEl.querySelectorAll(':scope > .pane-tab')) as HTMLElement[]
         const insertBefore = afterRemoval[insertAt] ?? null
         scrollEl.insertBefore(draggedEl, insertBefore)
+        this.paneTabsDomTouched = true
     }
 
     /**
@@ -1291,16 +1359,24 @@ export class WorkspaceComponent extends TopLevelTab implements AfterViewInit, On
         // Rebuild the strip from the model: the DOM was moved by hand, and a
         // plain CD pass would leave it as-is.
         if (state) {
+            this.paneTabsDomTouched = false
             this.reRenderPaneTabs()
         }
     }
 
     /** @hidden PaneDragHost — restore `pane`'s tab strip to its pre-drag DOM
-     *  order (drag cancelled or pointer left the header). */
-    cancelLiveReorder (pane: Pane): void {
+     *  order (drag cancelled or pointer left the header). When `rebuildView` is
+     *  false (pointer left header mid-drag), restore DOM order in-place without
+     *  re-creating chips so the dragged element stays attached and keeps its
+     *  `(dragend)` listener; defer view sync until the drag finishes. */
+    cancelLiveReorder (pane: Pane, rebuildView = false): void {
         const state = this.liveReorder
         this.liveReorder = null
         if (!state) {
+            if (rebuildView && this.paneTabsDomTouched) {
+                this.paneTabsDomTouched = false
+                this.reRenderPaneTabs()
+            }
             return
         }
         // Re-append children in the captured original order. appendChild on an
@@ -1310,9 +1386,10 @@ export class WorkspaceComponent extends TopLevelTab implements AfterViewInit, On
                 state.scrollEl.appendChild(el)
             }
         }
-        // Rebuild from the model regardless, so a missed restore can't leave the
-        // strip desynced.
-        this.reRenderPaneTabs()
+        if (rebuildView && this.paneTabsDomTouched) {
+            this.paneTabsDomTouched = false
+            this.reRenderPaneTabs()
+        }
     }
 
     /** @hidden PaneDragHost */
@@ -1369,42 +1446,58 @@ export class WorkspaceComponent extends TopLevelTab implements AfterViewInit, On
         params.inputs.customTitle = payload.tabCustomTitle ?? ''
         params.inputs.disableDynamicTitle = payload.disableDynamicTitle ?? false
         params.inputs.icon = payload.tabIcon ?? null
+
+        this.app.selectTab(this)
+
+        // Ensure this workspace's viewContainer is initialized BEFORE claiming
+        // the drag and attaching live PTY/SSH handles so a brand-new window
+        // closing mid-init never steals ownership before rollback.
+        // eslint-disable-next-line @typescript-eslint/no-unnecessary-condition
+        if (!this.viewContainer) {
+            await this.initialized$.toPromise()
+            if (this.isDestroyed) {
+                return false
+            }
+        }
+
+        // Atomically reserve the drag in main before attaching to live PTY/SSH
+        // handles so a timed-out or already-claimed drag never steals output.
+        if (payload.dragId && !this.hostApp.claimNativeDrag(payload.dragId)) {
+            return false
+        }
         const session = this.tabsService.create(params as NewTabParameters<SessionTab>)
         if (!session.attachForTransfer()) {
+            if (payload.dragId) {
+                this.hostApp.releaseNativeDrag(payload.dragId)
+            }
             session.destroy()
             return false
         }
         let placed = false
         try {
-            this.app.selectTab(this)
-
-            // This workspace may be brand-new (an empty-window cross-window drop):
-            // its #vc ViewChild / host element only exist after the first render,
-            // but paneHit needs them to hit-test the panes — call it before
-            // ngAfterViewInit and it throws on the null viewContainer, aborting the
-            // whole drop and leaving a dangling empty workspace.
-            // eslint-disable-next-line @typescript-eslint/no-unnecessary-condition
-            if (!this.viewContainer) {
-                await this.initialized$.toPromise()
-                if (this.isDestroyed) {
-                    return false
-                }
-            }
-
-            // Same placement routing as the in-window gesture: header / body centre
-            // merge into the HOVERED pane as a tab (one shown, the rest hidden);
-            // body edges split. Nowhere valid → merge into the focused pane.
-            const hit = this.paneHit(x, y)
-            if (hit && hit.side !== 'all') {
+            // Same placement routing as the in-window gesture: pane header or
+            // body centre merges into the hovered pane as a tab; body edges
+            // split. Nowhere valid → merge into the focused pane.
+            const hHit = this.headerHit(x, y)
+            const hit = hHit ? null : this.paneHit(x, y)
+            if (hHit) {
+                await this.addSessionAt(session, { pane: hHit.pane, side: 'all' })
+            } else if (hit && hit.side !== 'all') {
                 await this.addTabAt(session, hit.pane.tabs[0] ?? null, hit.side)
             } else if (hit) {
                 await this.addSessionAt(session, { pane: hit.pane, side: 'all' })
             } else {
                 await this.addTabToPane(session)
             }
+            if (!this.hostApp.nativeDragAccepted(payload.dragId)) {
+                return false
+            }
             placed = true
         } finally {
             if (!placed) {
+                if (payload.dragId) {
+                    this.hostApp.releaseNativeDrag(payload.dragId)
+                }
                 this.keepSessionAlive(session, true)
                 session.destroy()
             }
@@ -1538,8 +1631,12 @@ export class WorkspaceComponent extends TopLevelTab implements AfterViewInit, On
             if (this.isDestroyed) {
                 return
             }
-            await this.attachPaneTabs(pane)
+            await this.attachPaneTabs(pane, { skipIfAttached: true })
             this.root.normalize()
+            if (pane.tab) {
+                this.focus(pane.tab)
+            }
+            this.layout()
             return
         }
 
@@ -1580,9 +1677,11 @@ export class WorkspaceComponent extends TopLevelTab implements AfterViewInit, On
             tab.destroy()
             return
         }
-        // The session leaves this workspace: drop its broadcast mark before it
-        // lands anywhere else (another workspace may not be in focus-all mode).
+        // The session leaves this workspace: drop its broadcast mark and
+        // immediately tear down per-workspace DOM/RxJS bindings so moving a
+        // tab between workspaces never leaks this WorkspaceComponent.
         if (tab instanceof SessionTab) { tab.setBroadcastFocus(false) }
+        this.detachTabBindings(tab)
         pane.tabs = pane.tabs.filter(x => x !== tab)
         tab.removeFromContainer()
         tab.parent = null
@@ -1630,10 +1729,16 @@ export class WorkspaceComponent extends TopLevelTab implements AfterViewInit, On
             if (position < 0) { return }
             const newSession = newTab as SessionTab
             if (tab instanceof SessionTab) { tab.setBroadcastFocus(false) }
+            this.detachTabBindings(tab as SessionTab)
             tab.removeFromContainer()
+            tab.parent = null
             // The old session leaves this workspace: drop its detached view
             // reference or it stays retained until the whole workspace dies.
             this.viewRefs.delete(tab as SessionTab)
+            if (this.focusedTab === tab) {
+                this.focusedTab = newSession
+            }
+            this.tabRemoved.next(tab)
             this.adoptTab(newSession)
             pane.tabs[position] = newSession
             if (pane.activeTab === tab) { pane.activeTab = newSession }
@@ -1720,10 +1825,15 @@ export class WorkspaceComponent extends TopLevelTab implements AfterViewInit, On
             this.focus(tab)
             this.cleanRoot()
         } else {
-            const relativeTab = target.relativeTab ?? target.pane?.tabs[0] ?? null
+            const relativeTab = (target.relativeTab && target.relativeTab !== tab ? target.relativeTab : null)
+                ?? target.pane?.tabs.find(t => t !== tab)
+                ?? null
             this.removeTabFromPane(sourcePane, tab)
-            void this.addTabAt(tab, relativeTab, target.side)
-            this.cleanRoot()
+            void this.addTabAt(tab, relativeTab, target.side).finally(() => {
+                if (!this.isDestroyed) {
+                    this.cleanRoot()
+                }
+            })
         }
     }
 
@@ -1748,7 +1858,7 @@ export class WorkspaceComponent extends TopLevelTab implements AfterViewInit, On
         // headers to tabs by DOM order (the tab bar renders one `tab-header`
         // per entry of `AppService.tabs`, in order).
         const tabs = this.app.tabs
-        const headers = document.querySelectorAll('tab-header')
+        const headers = document.querySelectorAll('.tab-bar tab-header')
         if (headers.length !== tabs.length) {
             // The renderer may lag a freshly added/removed tab — skip rather
             // than mis-map.
@@ -1769,7 +1879,7 @@ export class WorkspaceComponent extends TopLevelTab implements AfterViewInit, On
 
     /** @hidden PaneDragHost */
     async moveSessionToWorkspace (tab: SessionTab, target: WorkspaceComponent): Promise<void> {
-        if (target === this || tab.parent !== this) {
+        if (target === this || target.isDestroyed || tab.parent !== this) {
             return
         }
         const pane = this.getPaneOf(tab)
@@ -1777,28 +1887,44 @@ export class WorkspaceComponent extends TopLevelTab implements AfterViewInit, On
             return
         }
         // Detach the session's view without destroying it.
+        if (tab instanceof SessionTab) { tab.setBroadcastFocus(false) }
+        this.detachTabBindings(tab)
         pane.tabs = pane.tabs.filter(x => x !== tab)
         if (pane.activeTab === tab) {
             pane.activeTab = pane.tabs[0] ?? null
+        }
+        if (this.focusedTab === tab) {
+            this.focusedTab = null
         }
         tab.removeFromContainer()
         tab.parent = null
         this.viewRefs.delete(tab)
         this.tabRemoved.next(tab)
+        if (this.focusAllMode) {
+            this.applyFocusAllState()
+        }
         this.updateTitle()
 
         // Re-home it into the target workspace (focused pane, or a new pane if
         // the target is empty), then bring that workspace to the front.
-        await target.addTabToPane(tab)
-        if (this.app.activeTab !== target) {
-            this.app.selectTab(target)
+        try {
+            await target.addTabToPane(tab)
+            if (this.app.activeTab !== target) {
+                this.app.selectTab(target)
+            }
+        } finally {
+            // Collapse the source tree — if it ended up empty it closes itself,
+            // matching the remove-last-tab flow.
+            if (!this.isDestroyed) {
+                this.cleanRoot()
+            }
         }
-        // Collapse the source tree — if it ended up empty it closes itself,
-        // matching the remove-last-tab flow.
-        this.cleanRoot()
     }
 
     destroy (): void {
+        for (const tab of [...this.tabCleanup.keys()]) {
+            this.detachTabBindings(tab)
+        }
         for (const x of this.getAllTabs()) {
             // Only destroy sub-tabs still attached to the view; tabs already
             // detached by `removeTab` must not be destroyed a second time.
@@ -1932,6 +2058,11 @@ export class WorkspaceComponent extends TopLevelTab implements AfterViewInit, On
         tab.parent = this
         const ref = tab.insertIntoContainer(this.viewContainer)
         this.viewRefs.set(tab, ref)
+        this.detachTabBindings(tab)
+        const abort = new AbortController()
+        const detach$ = new Subject<void>()
+        this.tabCleanup.set(tab, { abort, detach$ })
+        const hostEl = ref.rootNodes[0] as HTMLElement|undefined
         // Press-to-focus: ANY button focuses the pane under the pointer. The
         // DOM `click` event only ever fires for the primary button, so
         // middle-click paste / right-click menus used to leave the pane
@@ -1940,41 +2071,46 @@ export class WorkspaceComponent extends TopLevelTab implements AfterViewInit, On
         // would swallow a bubbling listener before it ever ran. Presses into
         // keyboard-focusable UI (search panel inputs) are skipped so the
         // terminal does not steal their focus.
-        tab.addEventListenerUntilDestroyed(ref.rootNodes[0], 'mousedown', (event: MouseEvent) => {
+        hostEl?.addEventListener('mousedown', (event: MouseEvent) => {
             const target = event.target as HTMLElement | null
             if (target?.closest('input, textarea, select, [contenteditable="true"]')) { return }
-            // Guard: the session may have been moved to another workspace, in
-            // which case this workspace must not claim focus on its behalf.
             if (this.getAllTabs().includes(tab)) { this.focus(tab) }
-        }, { capture: true })
+        }, { capture: true, signal: abort.signal })
         if (this.config.store.terminal.focusFollowsMouse) {
-            tab.addEventListenerUntilDestroyed(ref.rootNodes[0], 'mousemove', () => {
+            hostEl?.addEventListener('mousemove', () => {
                 if (this._spannerResizing || !this.getAllTabs().includes(tab)) { return }
                 this.focus(tab)
-            })
+            }, { signal: abort.signal })
         }
 
-        tab.subscribeUntilDestroyed(this.observeUntilChildDetached(tab, tab.focused$), () => this.updateTitle())
-        tab.subscribeUntilDestroyed(this.observeUntilChildDetached(tab, tab.titleChange$), () => this.updateTitle())
-        tab.subscribeUntilDestroyed(this.observeUntilChildDetached(tab, tab.activity$), a => a ? this.displayActivity() : this.clearActivity())
-        tab.subscribeUntilDestroyed(this.observeUntilChildDetached(tab, tab.progress$), p => this.setProgress(p))
+        const bind = <T>(obs: Observable<T>, fn: (v: T) => void) => {
+            this.subscribeUntilDestroyed(obs.pipe(takeUntil(detach$)), fn)
+        }
+        bind(tab.focused$, () => this.updateTitle())
+        bind(tab.titleChange$, () => this.updateTitle())
+        bind(tab.activity$, a => a ? this.displayActivity() : this.clearActivity())
+        bind(tab.progress$, p => this.setProgress(p))
         if (tab.title) { this.updateTitle() }
-        tab.subscribeUntilDestroyed(
-            this.observeUntilChildDetached(tab, tab.recoveryStateChangedHint$),
-            () => this.recoveryStateChangedHint.next(),
-        )
-        this.subscribeUntilDestroyed(
-            this.observeUntilChildDetached(tab, tab.destroyed$),
-            () => this.removeTab(tab),
-        )
+        bind(tab.recoveryStateChangedHint$, () => this.recoveryStateChangedHint.next())
+        bind(tab.destroyed$, () => this.removeTab(tab))
     }
 
-    private observeUntilChildDetached<T> (tab: SessionTab, event: Observable<T>): Observable<T> {
-        return event.pipe(takeWhile(() => this.getAllTabs().includes(tab)))
+    private detachTabBindings (tab: SessionTab): void {
+        const entry = this.tabCleanup.get(tab)
+        if (!entry) {
+            return
+        }
+        this.tabCleanup.delete(tab)
+        entry.abort.abort()
+        entry.detach$.next()
+        entry.detach$.complete()
     }
 
     private onAfterTabAdded (tab: SessionTab) {
         setImmediate(() => {
+            if (this.isDestroyed) {
+                return
+            }
             this.layout()
             this.tabAdded.next(tab)
             this.focus(tab)

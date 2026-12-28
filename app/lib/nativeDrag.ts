@@ -1,11 +1,17 @@
 import { ipcMain, screen, WebContents } from 'electron'
 
+const NATIVE_DRAG_TTL_MS = 5 * 60 * 1000
+const WORKSPACE_TRANSFER_TIMEOUT_MS = 15_000
+
 interface NativeDrag {
     source: WebContents
     savedState: any
     cancel: () => void
     onNavigate: (_event: unknown, _url: string, isInPlace: boolean, isMainFrame: boolean) => void
+    ttlTimer?: ReturnType<typeof setTimeout>
+    transferTimer?: ReturnType<typeof setTimeout>
     receiver?: WebContents
+    sourceEnded?: boolean
     resolve?: (accepted: boolean) => void
 }
 
@@ -28,6 +34,8 @@ interface NativeDrag {
  *                      the registered state (workspace tokens)
  *  - receiving window `app:native-drag-state {dragId}` → return the state
  *                      (sync); null once the source released the drag
+ *  - receiving window `app:native-drag-claim {dragId}` → atomically reserve a
+ *                      single-session drag before calling attachForTransfer()
  *  - receiving window successfully restored a single session
  *                    `app:native-drag-accepted {dragId}` → notify the source
  *  - source renderer `window:native-drag-committed {dragId}` → drop local copy
@@ -55,6 +63,14 @@ export function setupNativeDrag (): void {
         const entry = sources.get(id)
         if (!entry) { return }
         sources.delete(id)
+        if (entry.ttlTimer) {
+            clearTimeout(entry.ttlTimer)
+            entry.ttlTimer = undefined
+        }
+        if (entry.transferTimer) {
+            clearTimeout(entry.transferTimer)
+            entry.transferTimer = undefined
+        }
         unwatch(entry.source, entry)
         if (entry.receiver) {
             unwatch(entry.receiver, entry)
@@ -71,7 +87,9 @@ export function setupNativeDrag (): void {
                 finish(id)
             }
         }
-        const entry: NativeDrag = { source: event.sender, savedState, cancel, onNavigate }
+        const ttlTimer = setTimeout(cancel, NATIVE_DRAG_TTL_MS)
+        ttlTimer.unref()
+        const entry: NativeDrag = { source: event.sender, savedState, cancel, onNavigate, ttlTimer }
         sources.set(id, entry)
         watch(event.sender, entry)
     })
@@ -84,22 +102,87 @@ export function setupNativeDrag (): void {
     })
 
     ipcMain.on('app:native-drag-end', (event, dragId) => {
-        if (sources.get(String(dragId))?.source === event.sender) {
-            finish(String(dragId))
+        const id = String(dragId)
+        const entry = sources.get(id)
+        if (entry?.source !== event.sender) {
+            return
         }
+        // If a receiver window has already claimed this single-session drag
+        // and is still alive, remember that the source ended and let the
+        // receiver's commit/release or transfer timeout settle it.
+        if (entry.receiver && !entry.receiver.isDestroyed() && entry.savedState?.type !== 'app:split-tab') {
+            entry.sourceEnded = true
+            return
+        }
+        finish(id)
     })
 
     ipcMain.on('app:native-drag-state', (event, dragId) => {
         event.returnValue = sources.get(String(dragId))?.savedState ?? null
     })
 
-    ipcMain.on('app:native-drag-accepted', (_event, dragId) => {
-        const entry = sources.get(String(dragId))
-        if (!entry || entry.receiver !== undefined || entry.savedState?.type === 'app:split-tab') {
+    ipcMain.on('app:native-drag-claim', (event, dragId) => {
+        const id = String(dragId)
+        const entry = sources.get(id)
+        if (
+            !entry
+            || entry.receiver !== undefined
+            || entry.source === event.sender
+            || entry.source.isDestroyed()
+            || entry.savedState?.type === 'app:split-tab'
+        ) {
+            event.returnValue = false
             return
         }
-        finish(String(dragId))
-        entry.source.send('window:native-drag-committed', String(dragId))
+        entry.receiver = event.sender
+        watch(event.sender, entry)
+        if (entry.transferTimer) {
+            clearTimeout(entry.transferTimer)
+        }
+        entry.transferTimer = setTimeout(() => finish(id, false), WORKSPACE_TRANSFER_TIMEOUT_MS)
+        entry.transferTimer.unref()
+        event.returnValue = true
+    })
+
+    ipcMain.on('app:native-drag-release', (event, dragId) => {
+        const id = String(dragId)
+        const entry = sources.get(id)
+        if (entry?.receiver === event.sender && !entry.resolve) {
+            unwatch(event.sender, entry)
+            entry.receiver = undefined
+            if (entry.transferTimer) {
+                clearTimeout(entry.transferTimer)
+                entry.transferTimer = undefined
+            }
+            if (entry.sourceEnded) {
+                finish(id, false)
+            }
+        }
+    })
+
+    ipcMain.on('app:native-drag-accepted', (event, dragId) => {
+        const id = String(dragId)
+        const entry = sources.get(id)
+        if (
+            !entry
+            || entry.source === event.sender
+            || entry.receiver !== undefined && entry.receiver !== event.sender
+            || entry.savedState?.type === 'app:split-tab'
+        ) {
+            event.returnValue = false
+            return
+        }
+        finish(id)
+        if (entry.source.isDestroyed()) {
+            event.returnValue = false
+            return
+        }
+        try {
+            entry.source.send('window:native-drag-committed', id)
+            event.returnValue = true
+        } catch {
+            event.returnValue = false
+        }
     })
 
     // A workspace is provisional until the source checks that its sessions
@@ -111,12 +194,32 @@ export function setupNativeDrag (): void {
         if (!entry || entry.receiver !== undefined || entry.source === event.sender || entry.savedState?.type !== 'app:split-tab') {
             return false
         }
+        if (entry.source.isDestroyed()) {
+            finish(dragId)
+            return false
+        }
         return new Promise<boolean>(resolve => {
             entry.resolve = resolve
             entry.receiver = event.sender
             watch(event.sender, entry)
-            entry.source.send('window:workspace-transfer-request', dragId)
+            // Mirror the renderer's transfer timeout in main so a late confirm
+            // can never commit after the receiver already discarded its copy.
+            entry.transferTimer = setTimeout(() => finish(dragId, false), WORKSPACE_TRANSFER_TIMEOUT_MS)
+            entry.transferTimer.unref()
+            try {
+                entry.source.send('window:workspace-transfer-request', dragId)
+            } catch {
+                finish(dragId)
+            }
         })
+    })
+
+    ipcMain.on('app:workspace-transfer-cancel', (event, id: string) => {
+        const dragId = String(id)
+        const entry = sources.get(dragId)
+        if (entry && (entry.receiver === event.sender || entry.source === event.sender)) {
+            finish(dragId, false)
+        }
     })
 
     ipcMain.on('app:workspace-transfer-confirm', (event, id: string) => {

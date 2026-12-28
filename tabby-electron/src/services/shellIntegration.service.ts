@@ -5,6 +5,7 @@ import { firstValueFrom } from 'rxjs'
 import { Injectable, Injector } from '@angular/core'
 import { HostAppService, Platform, TranslateService, LocaleService, ConfigService } from 'tabby-core'
 import { ElectronService } from '../services/electron.service'
+import { quoteWindowsCommandArg } from './dockMenu.service'
 import { Shell, ShellProvider, UACService } from 'tabby-local'
 
 /* eslint-disable block-scoped-var */
@@ -50,7 +51,7 @@ export class ShellIntegrationService {
             )
             this.automatorWorkflowsDestination = path.join(process.env.HOME!, 'Library', 'Services')
         }
-        this.updatePaths()
+        this.updatePaths().catch(err => console.warn('[shell-integration] failed to update paths:', err))
     }
 
     /**
@@ -94,6 +95,9 @@ export class ShellIntegrationService {
         if (this.hostApp.platform === Platform.macOS) {
             return fs.exists(path.join(this.automatorWorkflowsDestination, this.automatorWorkflows[0]))
         } else if (this.hostApp.platform === Platform.Windows) {
+            if (typeof wnr === 'undefined' || !wnr?.getRegistryKey) {
+                return false
+            }
             return !!wnr.getRegistryKey(wnr.HK.CU, this.openLocations[0])
         }
         return true
@@ -107,6 +111,9 @@ export class ShellIntegrationService {
                 await execFile('cp', ['-r', path.join(this.automatorWorkflowsLocation, wf), this.automatorWorkflowsDestination])
             }
         } else if (this.hostApp.platform === Platform.Windows) {
+            if (typeof wnr === 'undefined' || !wnr?.createRegistryKey) {
+                return
+            }
             const shells = await this.getShells()
             const adminAvailable = !!this.getUAC()?.isAvailable
             for (const location of this.openLocations) {
@@ -131,6 +138,9 @@ export class ShellIntegrationService {
                 await execFile('rm', ['-rf', path.join(this.automatorWorkflowsDestination, wf)])
             }
         } else if (this.hostApp.platform === Platform.Windows) {
+            if (typeof wnr === 'undefined' || !wnr?.deleteRegistryKey) {
+                return
+            }
             for (const location of [...this.openLocations, this.pasteLocation, this.folderPasteLocation]) {
                 wnr.deleteRegistryKey(wnr.HK.CU, location)
             }
@@ -192,7 +202,9 @@ export class ShellIntegrationService {
 
             const commandPath = `${verbPath}\\command`
             wnr.createRegistryKey(wnr.HK.CU, commandPath)
-            const command = `${this.quote(exe)} open --profile=${entry.shellId}${entry.admin ? ' --admin' : ''} --directory="%V"`
+            // Append `\.` to `%V` so drive roots like `C:\` expand to `C:\\.`
+            // rather than `C:\"` (which CommandLineToArgvW parses as a literal quote).
+            const command = `${quoteWindowsCommandArg(exe)} open ${quoteWindowsCommandArg(`--profile=${entry.shellId}`)}${entry.admin ? ' --admin' : ''} --directory="%V\\."`
             wnr.setRegistryValue(wnr.HK.CU, commandPath, '', wnr.REG.SZ, command)
         })
     }
@@ -205,7 +217,7 @@ export class ShellIntegrationService {
 
         const commandPath = `${location}\\command`
         wnr.createRegistryKey(wnr.HK.CU, commandPath)
-        wnr.setRegistryValue(wnr.HK.CU, commandPath, '', wnr.REG.SZ, `${this.quote(exe)} paste "%V"`)
+        wnr.setRegistryValue(wnr.HK.CU, commandPath, '', wnr.REG.SZ, `${quoteWindowsCommandArg(exe)} paste "%V"`)
     }
 
     private async getShells (): Promise<Shell[]> {
@@ -220,10 +232,6 @@ export class ShellIntegrationService {
 
     private sanitizeVerbName (id: string): string {
         return id.replace(/[^a-zA-Z0-9_-]/g, '')
-    }
-
-    private quote (p: string): string {
-        return `"${p}"`
     }
 
     private async updatePaths (): Promise<void> {

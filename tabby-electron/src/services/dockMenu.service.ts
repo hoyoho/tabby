@@ -1,16 +1,28 @@
-import { NgZone, Injectable } from '@angular/core'
+import { NgZone, Injectable, OnDestroy } from '@angular/core'
+import { Subscription } from 'rxjs'
 import { ConfigService, HostAppService, Platform, ProfilesService, TranslateService } from 'tabby-core'
 import { ElectronService } from './electron.service'
 
+/**
+ * Escapes an argument for Windows CommandLineToArgvW parsing (Jump List task args).
+ */
+export function quoteWindowsCommandArg (value: string): string {
+    return `"${value.replace(/(\\*)"/g, '$1$1\\"').replace(/(\\+)$/, '$1$1')}"`
+}
+
 /** @hidden */
 @Injectable({ providedIn: 'root' })
-export class DockMenuService {
+export class DockMenuService implements OnDestroy {
     appVersion: string
     // Serialized profile/recents identity of the last Windows Jump List build:
     // config changes fire often and a redundant setJumpList re-logs the native
     // "Failed to append custom category" ERROR per category on systems whose
     // privacy settings block custom categories.
     private lastJumpListKey: string|null = null
+    private configChangedSub: Subscription
+    private onRefreshDockMenu = (): void => {
+        void this.zone.run(() => this.update(true)).catch(() => undefined)
+    }
 
     private constructor (
         private configService: ConfigService,
@@ -20,18 +32,29 @@ export class DockMenuService {
         private profilesService: ProfilesService,
         private translate: TranslateService,
     ) {
-        this.configService.changed$.subscribe(() => this.update())
+        this.configChangedSub = this.configService.changed$.subscribe(() => {
+            void this.update().catch(() => undefined)
+        })
+        this.electron.ipcRenderer.on('host:refresh-dock-menu', this.onRefreshDockMenu)
     }
 
-    async update (): Promise<void> {
+    ngOnDestroy (): void {
+        this.configChangedSub.unsubscribe()
+        this.electron.ipcRenderer.off('host:refresh-dock-menu', this.onRefreshDockMenu)
+    }
+
+    async update (force = false): Promise<void> {
         let profiles = await this.profilesService.getProfiles()
         profiles = profiles.filter(x => x.id && !this.configService.store.profileBlacklist.includes(x.id))
         const recentProfiles = this.profilesService.getRecentProfiles().filter(x => x.id && !this.configService.store.profileBlacklist.includes(x.id))
 
         if (this.hostApp.platform === Platform.Windows) {
-            // Skip rebuilds when the profile/recents set did not change.
-            const key = JSON.stringify([profiles.map(p => p.id), recentProfiles.map(p => p.id)])
-            if (key === this.lastJumpListKey) {
+            // Skip rebuilds when the profile/recents IDs and names did not change.
+            const key = JSON.stringify([
+                profiles.map(p => [p.id, p.name]),
+                recentProfiles.map(p => [p.id, p.name]),
+            ])
+            if (!force && key === this.lastJumpListKey) {
                 return
             }
             this.lastJumpListKey = key
@@ -54,7 +77,7 @@ export class DockMenuService {
                         name: this.translate.instant('Profiles'),
                         items: profiles.map(profile => ({
                             type: 'task', program: process.execPath,
-                            args: `profile "${profile.name}"`,
+                            args: `profile ${quoteWindowsCommandArg(profile.name)}`,
                             title: profile.name,
                             iconPath: process.execPath,
                             iconIndex: 0,

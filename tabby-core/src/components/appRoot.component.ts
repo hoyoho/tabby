@@ -202,6 +202,7 @@ export class AppRootComponent {
         })
 
         this.app.tabRemoved$.subscribe(tab => {
+            this.lastTabRemovedAt = Date.now()
             for (const tabBody of this.tabBodies) {
                 if (tabBody.tab === tab) {
                     tabBody.detach()

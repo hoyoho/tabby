@@ -283,6 +283,7 @@ export abstract class BaseTabComponent extends BaseComponent {
         this._destroyCalled = true
         this.focused.complete()
         this.blurred.complete()
+        this.visibility.complete()
         this.titleChange.complete()
         this.progress.complete()
         this.activity.complete()

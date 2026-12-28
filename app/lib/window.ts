@@ -4,6 +4,7 @@ import { BrowserWindow, app, ipcMain, IpcMainEvent, Rectangle, Menu, screen, Bro
 import ElectronConfig = require('electron-config')
 import * as os from 'os'
 import * as path from 'path'
+import { fileURLToPath } from 'url'
 import macOSRelease from 'macos-release'
 import { compare as compareVersions } from 'compare-versions'
 
@@ -63,6 +64,8 @@ export class Window {
     private windowBounds?: Rectangle
     private closing = false
     private forceCloseTimer: ReturnType<typeof setTimeout>|null = null
+    private moveEndedTimeout: ReturnType<typeof setTimeout>|null = null
+    private resolveReady: (() => void)|null = null
     private lastVibrancy: VibrancyStyle = 'off'
     private disableVibrancyWhileDragging = false
     private touchBarControl: any
@@ -126,8 +129,8 @@ export class Window {
             const [left2, top2, right2, bottom2] = [closestDisplay.bounds.x, closestDisplay.bounds.y, closestDisplay.bounds.x + closestDisplay.bounds.width, closestDisplay.bounds.y + closestDisplay.bounds.height]
 
             if ((left2 > right1 || right2 < left1 || top2 > bottom1 || bottom2 < top1) && !maximized) {
-                bwOptions.x = closestDisplay.bounds.width / 2 - bwOptions.width / 2
-                bwOptions.y = closestDisplay.bounds.height / 2 - bwOptions.height / 2
+                bwOptions.x = Math.round(closestDisplay.bounds.x + closestDisplay.bounds.width / 2 - (bwOptions.width ?? 800) / 2)
+                bwOptions.y = Math.round(closestDisplay.bounds.y + closestDisplay.bounds.height / 2 - (bwOptions.height ?? 600) / 2)
             }
         }
 
@@ -151,8 +154,11 @@ export class Window {
         this.webContents = this.window.webContents
 
         this.window.webContents.once('did-finish-load', () => {
+            if (this.isDestroyed()) {
+                return
+            }
             if (process.platform === 'darwin') {
-                this.window.setVibrancy(macOSVibrancyType)
+                this.window!.setVibrancy(macOSVibrancyType)
             }
             // Windows is driven entirely by the renderer: it resolves the
             // stored style to one this machine can render and sends
@@ -163,34 +169,71 @@ export class Window {
             this.setDarkMode(this.configStore.appearance?.colorSchemeMode ?? 'dark')
 
             if (!options.hidden) {
-                if (maximized) {
-                    this.window.maximize()
+                const hasExplicitPosition = options.x !== undefined && options.y !== undefined
+                if (maximized && !hasExplicitPosition) {
+                    this.window!.maximize()
                 } else {
-                    this.window.show()
+                    this.window!.show()
                 }
-                this.window.focus()
-                this.window.moveTop()
-                application.focus()
+                this.window!.focus()
+                this.window!.moveTop()
             }
         })
 
         this.window.on('blur', () => {
             if (
+                !this.isDestroyed() &&
                 this.isDocked() &&
                 this.configStore.appearance?.dockHideOnBlur &&
                 !BrowserWindow.getFocusedWindow() &&
-                this.window.isEnabled()
+                this.window!.isEnabled()
             ) {
                 this.hide()
             }
         })
 
-        this.window.loadFile(path.join(app.getAppPath(), 'dist', 'index.html'))
+        const indexPath = path.resolve(app.getAppPath(), 'dist', 'index.html')
+        this.window.loadFile(indexPath)
+        this.window.webContents.on('will-navigate', (event, navigationUrl) => {
+            try {
+                const parsed = new URL(navigationUrl)
+                if (parsed.protocol !== 'file:') {
+                    event.preventDefault()
+                    return
+                }
+                const targetPath = path.resolve(fileURLToPath(parsed))
+                const samePath = process.platform === 'win32'
+                    ? targetPath.toLowerCase() === indexPath.toLowerCase()
+                    : targetPath === indexPath
+                if (!samePath) {
+                    event.preventDefault()
+                }
+            } catch {
+                event.preventDefault()
+            }
+        })
 
         this.window.webContents.setVisualZoomLevelLimits(1, 1)
         this.window.webContents.setZoomFactor(1)
-        this.window.webContents.session.setPermissionCheckHandler(() => true)
-        this.window.webContents.session.setDevicePermissionHandler(() => true)
+        const allowedPermissions = new Set([
+            'clipboard-read',
+            'clipboard-sanitized-write',
+            'notifications',
+            'serial',
+            'hid',
+            'usb',
+            'fullscreen',
+        ])
+        const isFileOrigin = (origin?: string|null): boolean => typeof origin === 'string' && origin.startsWith('file://')
+        this.window.webContents.session.setPermissionCheckHandler((wc, permission, requestingOrigin, details) => {
+            // eslint-disable-next-line @typescript-eslint/prefer-nullish-coalescing
+            const origin = requestingOrigin || details.securityOrigin || details.requestingUrl || wc?.getURL()
+            return isFileOrigin(origin) && allowedPermissions.has(permission)
+        })
+        this.window.webContents.session.setPermissionRequestHandler((_wc, permission, callback, details) => {
+            callback(isFileOrigin(details.requestingUrl) && allowedPermissions.has(permission))
+        })
+        this.window.webContents.session.setDevicePermissionHandler(details => isFileOrigin(details.origin))
         this.window.webContents.session.setSpellCheckerEnabled(false)
 
         if (process.platform === 'darwin') {
@@ -208,14 +251,18 @@ export class Window {
         this.setupWindowManagement()
 
         this.ready = new Promise(resolve => {
+            this.resolveReady = () => {
+                this.resolveReady = null
+                resolve()
+            }
             const listener = (event: IpcMainEvent) => {
                 // The window can be closed mid-bootstrap (tear-off merged
                 // away): `this.window` is already nulled by the closed handler
-                // while the queued app:ready still arrives 鈥?guard it, the
+                // while the queued app:ready still arrives — guard it, the
                 // unhandled throw would take the whole main process down.
                 if (this.window && event.sender === this.window.webContents) {
                     this.unlisten('app:ready', listener)
-                    resolve()
+                    this.resolveReady?.()
                 }
             }
             this.listen('app:ready', listener)
@@ -224,12 +271,18 @@ export class Window {
 
     makeMain (): void {
         this.isMainWindow = true
-        this.window.webContents.send('host:became-main-window')
+        if (this.isDestroyed()) {
+            return
+        }
+        this.window!.webContents.send('host:became-main-window')
     }
 
     setVibrancy (style: VibrancyStyle, userRequested?: boolean): void {
         if (userRequested ?? true) {
             this.lastVibrancy = style
+        }
+        if (!this.window || this.window.isDestroyed()) {
+            return
         }
         const enabled = style !== 'off'
         if (process.platform === 'win32') {
@@ -271,25 +324,31 @@ export class Window {
     }
 
     focus (): void {
-        this.window.focus()
+        if (this.isDestroyed()) {
+            return
+        }
+        this.window!.focus()
     }
 
     send (event: string, ...args: any[]): void {
-        if (!this.window) {
+        if (this.isDestroyed()) {
             return
         }
-        this.window.webContents.send(event, ...args)
+        this.window!.webContents.send(event, ...args)
         if (event === 'host:config-change') {
             this.configStore = args[0]
             this.enableDockedWindowStyles(this.isDockedOnTop())
         }
     }
 
-    applyConfigChange (config: any, sender: WebContents): void {
+    applyConfigChange (config: any, senderId: number): void {
         this.configStore = config
+        if (this.isDestroyed()) {
+            return
+        }
         this.syncDockingState()
         this.enableDockedWindowStyles(this.isDockedOnTop())
-        if (this.webContents.id !== sender.id) {
+        if (this.webContents.id !== senderId) {
             this.webContents.send('host:config-change', config)
         }
     }
@@ -299,11 +358,11 @@ export class Window {
     }
 
     isFocused (): boolean {
-        return this.window.isFocused()
+        return !this.isDestroyed() && this.window!.isFocused()
     }
 
     isVisible (): boolean {
-        return this.window.isVisible()
+        return !this.isDestroyed() && this.window!.isVisible()
     }
 
     isDockedOnTop (): boolean {
@@ -362,61 +421,79 @@ export class Window {
     }
 
     async hide (): Promise<void> {
+        if (this.isDestroyed()) {
+            return
+        }
         if (process.platform === 'darwin') {
             // Lose focus
             Menu.sendActionToFirstResponder('hide:')
             // Don't disable docked window styles when hiding - keep dock hidden if feature is enabled
             if (this.isDockedOnTop()) {
                 // Temporarily disable always-on-top and other properties while hidden
-                if (this.window.isAlwaysOnTop()) {
-                    this.window.setAlwaysOnTop(false)
+                if (this.window!.isAlwaysOnTop()) {
+                    this.window!.setAlwaysOnTop(false)
                 }
             }
         }
-        this.window.blur()
-        this.window.hide()
+        this.window!.blur()
+        this.window!.hide()
     }
 
     async show (): Promise<void> {
         await this.enableDockedWindowStyles(this.isDockedOnTop())
-        this.window.show()
-        this.window.focus()
+        if (this.isDestroyed()) {
+            return
+        }
+        this.window!.show()
+        this.window!.focus()
     }
 
     async present (): Promise<void> {
         await this.show()
-        this.window.moveTop()
+        if (this.isDestroyed()) {
+            return
+        }
+        this.window!.moveTop()
     }
 
     passCliArguments (argv: string[], cwd: string, secondInstance: boolean): void {
         const urlArg = argv.find(arg => isTabbyURL(arg))
         if (urlArg) {
-            this.send('cli', parseTabbyURL(urlArg, cwd), cwd, secondInstance)
+            const parsed = parseTabbyURL(urlArg, cwd)
+            if (parsed) {
+                this.send('cli', parsed, cwd, secondInstance)
+            }
         } else {
-            this.send('cli', parseArgs(argv, cwd), cwd, secondInstance)
+            const parsed = parseArgs(argv, cwd)
+            if (parsed) {
+                this.send('cli', parsed, cwd, secondInstance)
+            }
         }
     }
 
     private async enableDockedWindowStyles (enabled: boolean) {
+        if (this.isDestroyed()) {
+            return
+        }
         this.syncDockingState()
         if (process.platform === 'darwin') {
             if (enabled) {
-                this.window.setAlwaysOnTop(true, 'screen-saver', 1)
-                if (!this.window.isVisibleOnAllWorkspaces()) {
-                    this.window.setVisibleOnAllWorkspaces(true, { visibleOnFullScreen: true })
+                this.window!.setAlwaysOnTop(true, 'screen-saver', 1)
+                if (!this.window!.isVisibleOnAllWorkspaces()) {
+                    this.window!.setVisibleOnAllWorkspaces(true, { visibleOnFullScreen: true })
                 }
-                if (this.window.fullScreenable) {
-                    this.window.setFullScreenable(false)
+                if (this.window!.fullScreenable) {
+                    this.window!.setFullScreenable(false)
                 }
             } else {
-                if (this.window.isAlwaysOnTop()) {
-                    this.window.setAlwaysOnTop(false)
+                if (this.window!.isAlwaysOnTop()) {
+                    this.window!.setAlwaysOnTop(false)
                 }
-                if (this.window.isVisibleOnAllWorkspaces()) {
-                    this.window.setVisibleOnAllWorkspaces(false)
+                if (this.window!.isVisibleOnAllWorkspaces()) {
+                    this.window!.setVisibleOnAllWorkspaces(false)
                 }
-                if (!this.window.fullScreenable) {
-                    this.window.setFullScreenable(true)
+                if (!this.window!.fullScreenable) {
+                    this.window!.setFullScreenable(true)
                 }
             }
         }
@@ -467,7 +544,7 @@ export class Window {
                 // If the renderer never confirms the close (e.g. it crashed
                 // while tearing down a WSL/ConPTY session), don't leave a half
                 // dead window holding the single-instance lock. Force the close
-                // so window-all-closed 鈫?app.quit() actually runs.
+                // so window-all-closed → app.quit() actually runs.
                 if (this.forceCloseTimer) {
                     clearTimeout(this.forceCloseTimer)
                 }
@@ -489,10 +566,6 @@ export class Window {
         })
 
         this.window.on('closed', () => {
-            if (this.forceCloseTimer) {
-                clearTimeout(this.forceCloseTimer)
-                this.forceCloseTimer = null
-            }
             this.destroy()
         })
 
@@ -500,12 +573,12 @@ export class Window {
             // A crashed/errored renderer (e.g. from a ConPTY teardown crash)
             // must not linger as a blank zombie window that blocks a fresh
             // launch; close it so the app can shut down cleanly.
-            if (this.closing || this.window?.isDestroyed()) {
+            if (this.closing || this.isDestroyed()) {
                 return
             }
             if (details.reason !== 'clean-exit') {
                 this.closing = true
-                this.window.close()
+                this.window!.close()
             }
         })
 
@@ -596,7 +669,7 @@ export class Window {
         })
 
         this.on('window-set-window-controls-color', (_, theme) => {
-            if (process.platform === 'win32') {
+            if (process.platform === 'win32' && typeof theme?.foreground === 'string') {
                 const symbolColor: string = theme.foreground
                 this.window?.setTitleBarOverlay(
                     {
@@ -618,16 +691,36 @@ export class Window {
             this.present()
         })
 
+        this.on('window-close-ack', () => {
+            // Renderer is alive and handling the close (e.g. showing a
+            // confirmation modal); cancel the crash-recovery force-close timer.
+            if (this.forceCloseTimer) {
+                clearTimeout(this.forceCloseTimer)
+                this.forceCloseTimer = null
+            }
+        })
+
+        this.on('window-close-cancel', () => {
+            if (this.forceCloseTimer) {
+                clearTimeout(this.forceCloseTimer)
+                this.forceCloseTimer = null
+            }
+            this.application.cancelQuit()
+        })
+
         this.on('window-close', () => {
             if (this.forceCloseTimer) {
                 clearTimeout(this.forceCloseTimer)
                 this.forceCloseTimer = null
             }
             this.closing = true
-            this.window.close()
+            this.window?.close()
         })
 
         this.on('window-set-touch-bar', (_, segments, selectedIndex) => {
+            if (!this.touchBarControl) {
+                return
+            }
             this.touchBarControl.segments = segments.map(s => ({
                 label: s.label,
                 icon: s.hasActivity ? activityIcon : undefined,
@@ -643,16 +736,16 @@ export class Window {
             this.disableVibrancyWhileDragging = value && this.configStore.hacks?.disableVibrancyWhileDragging
         })
 
-        let moveEndedTimeout: any = null
         const onBoundsChange = () => {
             if (this.lastVibrancy === 'off' || !this.disableVibrancyWhileDragging) {
                 return
             }
             this.setVibrancy('off', false)
-            if (moveEndedTimeout) {
-                clearTimeout(moveEndedTimeout)
+            if (this.moveEndedTimeout) {
+                clearTimeout(this.moveEndedTimeout)
             }
-            moveEndedTimeout = setTimeout(() => {
+            this.moveEndedTimeout = setTimeout(() => {
+                this.moveEndedTimeout = null
                 this.setVibrancy(this.lastVibrancy)
             }, 50)
         }
@@ -707,21 +800,6 @@ export class Window {
         this.on('window-set-position', (_event, x: number, y: number) => {
             this.window?.setPosition(Math.round(x), Math.round(y))
         })
-
-        this.on('window-get-state', event => {
-            if (!this.window || this.window.isDestroyed()) {
-                event.returnValue = null
-                return
-            }
-            event.returnValue = {
-                isMaximized: this.window.isMaximized(),
-                isFocused: this.window.isFocused(),
-                isDestroyed: false,
-                bounds: this.window.getBounds(),
-                position: this.window.getPosition(),
-                minimumSize: this.window.getMinimumSize(),
-            }
-        })
     }
 
     on (event: string, listener: (...args: any[]) => void): void {
@@ -744,11 +822,20 @@ export class Window {
     }
 
     private destroy () {
+        if (this.moveEndedTimeout) {
+            clearTimeout(this.moveEndedTimeout)
+            this.moveEndedTimeout = null
+        }
+        if (this.forceCloseTimer) {
+            clearTimeout(this.forceCloseTimer)
+            this.forceCloseTimer = null
+        }
         for (const { event, listener } of this.ipcListeners) {
             ipcMain.removeListener(event, listener)
         }
         this.ipcListeners = []
         this.window = null
+        this.resolveReady?.()
         this.closed.next()
         this.visible.complete()
         this.closed.complete()

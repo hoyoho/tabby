@@ -34,6 +34,15 @@ export abstract class HostAppService {
     /** Source: commit only while the receiving window is still waiting. */
     abstract confirmWorkspaceTransfer (dragId: string): boolean
 
+    /** Receiver/source: invalidate a timed-out or aborted workspace transfer. */
+    cancelWorkspaceTransfer (_dragId: string): void { /* optional host hook */ }
+
+    /** Receiver: atomically reserve a single-session drag before attaching. */
+    claimNativeDrag (_dragId: string): boolean { return true }
+
+    /** Receiver: release a claimed single-session drag if restore fails. */
+    releaseNativeDrag (_dragId: string): void { /* optional host hook */ }
+
     /**
      * Fired in the source window of a native (HTML5/system DnD) session drag
      * once the receiving window successfully restored the dragged session (its
@@ -109,7 +118,7 @@ export abstract class HostAppService {
      * Receiving side: the dragged session was successfully restored — tell the
      * main process to notify the source window (`nativeDragCommitted$`).
      */
-    abstract nativeDragAccepted (dragId: string): void
+    abstract nativeDragAccepted (dragId: string): boolean
 
     /**
      * Current cursor position in screen coordinates (DIP), sampled when

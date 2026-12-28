@@ -30,6 +30,7 @@ export class Application {
     private cachedPlasmaVersion?: [number, number] | null
     private globalHotkey$ = new Subject<void>()
     private quitRequested = false
+    private resourcesDestroyed = false
     userPluginsPath: string
 
     getWindows (): Window[] { return this.windows }
@@ -54,11 +55,12 @@ export class Application {
         })
 
         ipcMain.handle('app:save-config', async (event, config) => {
+            const senderId = event.sender.id
             await saveConfig(config)
             this.configStore = loadConfig()
             await applyProxy(this.configStore)
             for (const window of this.windows) {
-                window.applyConfigChange(this.configStore, event.sender)
+                window.applyConfigChange(this.configStore, senderId)
             }
         })
 
@@ -72,11 +74,18 @@ export class Application {
 
         ipcMain.on('app:register-global-hotkey', (_event, specs) => {
             globalShortcut.unregisterAll()
-            if (!this.shouldRegisterGlobalHotkeys()) {
+            if (!this.shouldRegisterGlobalHotkeys() || !Array.isArray(specs)) {
                 return
             }
             for (const spec of specs) {
-                globalShortcut.register(spec, () => this.globalHotkey$.next())
+                if (typeof spec !== 'string' || !spec) {
+                    continue
+                }
+                try {
+                    globalShortcut.register(spec, () => this.globalHotkey$.next())
+                } catch (err) {
+                    console.warn(`[hotkey] Failed to register global shortcut "${spec}":`, err)
+                }
             }
         })
 
@@ -122,24 +131,25 @@ export class Application {
         )
 
         if (!fs.existsSync(this.userPluginsPath)) {
-            fs.mkdirSync(this.userPluginsPath)
+            fs.mkdirSync(this.userPluginsPath, { recursive: true })
         }
 
         app.commandLine.appendSwitch('disable-http-cache')
         app.commandLine.appendSwitch('max-active-webgl-contexts', '9000')
 
         // Leave adapter selection to the OS unless the user supplies a flag
-        for (const flag of this.configStore.electronFlags || []) {
-            app.commandLine.appendSwitch(flag[0], flag[1])
+        for (const flag of Array.isArray(this.configStore.electronFlags) ? this.configStore.electronFlags : []) {
+            if (Array.isArray(flag) && typeof flag[0] === 'string' && flag[0]) {
+                app.commandLine.appendSwitch(flag[0], flag[1] != null ? String(flag[1]) : undefined)
+            }
         }
 
         app.on('before-quit', () => {
             this.quitRequested = true
-            this.telnetManager.destroyAll()
-            this.sshManager.destroyAll()
-            this.serialManager.destroyAll()
-            this.ptyManager.destroyAll()
-            this.hostBridge.destroyAll()
+        })
+
+        app.on('will-quit', () => {
+            this.destroyAllResources()
         })
 
         app.on('window-all-closed', () => {
@@ -147,6 +157,53 @@ export class Application {
                 app.quit()
             }
         })
+    }
+
+    destroyAllResources (): void {
+        if (this.resourcesDestroyed) {
+            return
+        }
+        this.resourcesDestroyed = true
+        this.disableTray()
+        this.telnetManager.destroyAll()
+        this.sshManager.destroyAll()
+        this.serialManager.destroyAll()
+        this.ptyManager.destroyAll()
+        this.hostBridge.destroyAll()
+    }
+
+    cancelQuit (): void {
+        this.quitRequested = false
+    }
+
+    rebindDockMenu (excludeWebContentsId?: number): void {
+        if (process.platform !== 'darwin') {
+            return
+        }
+        const isUsable = (w: Window | null | undefined): w is Window =>
+            !!w && !w.isDestroyed() && w.webContents.id !== excludeWebContentsId && !w.webContents.isCrashed()
+        const target = isUsable(this.lastFocusedWindow)
+            ? this.lastFocusedWindow
+            : this.windows.find(w => isUsable(w))
+        if (target) {
+            target.send('host:refresh-dock-menu')
+            return
+        }
+        this.restoreDefaultDockMenu()
+    }
+
+    restoreDefaultDockMenu (): void {
+        if (process.platform !== 'darwin') {
+            return
+        }
+        app.dock?.setMenu(Menu.buildFromTemplate([
+            {
+                label: 'New window',
+                click: () => {
+                    void this.newWindow()
+                },
+            },
+        ]))
     }
 
     init (): void {
@@ -157,33 +214,50 @@ export class Application {
     }
 
     async newWindow (options?: WindowOptions): Promise<Window> {
+        this.quitRequested = false
         const window = new Window(this, this.configStore, options)
         this.windows.push(window)
         if (this.windows.length === 1) {
             window.makeMain()
         }
-        window.visible$.subscribe(visible => {
-            if (visible) {
-                this.disableTray()
-            } else {
-                this.enableTray()
-            }
+        window.visible$.subscribe(() => {
+            this.syncTrayState()
         })
         const webContentsId = window.webContents.id
-        window.closed$.subscribe(() => {
-            this.windows = this.windows.filter(x => x !== window)
-            if (this.lastFocusedWindow === window) {
-                this.lastFocusedWindow = null
-            }
+        const cleanupWindowResources = () => {
             this.telnetManager.windowClosed(webContentsId)
             this.sshManager.windowClosed(webContentsId)
             this.serialManager.windowClosed(webContentsId)
             this.ptyManager.windowClosed(webContentsId)
             this.hostBridge.windowClosed(webContentsId)
+        }
+        // Renderer reload / top-level navigation / crash resets the renderer
+        // state without firing BrowserWindow 'closed'; release hosted resources
+        // and powerSaveBlockers immediately so they do not leak until close.
+        window.webContents.on('did-start-navigation', (_event, _url, isInPlace, isMainFrame) => {
+            if (!isInPlace && isMainFrame) {
+                cleanupWindowResources()
+            }
+        })
+        window.webContents.on('render-process-gone', () => {
+            cleanupWindowResources()
+        })
+        window.closed$.subscribe(() => {
+            this.windows = this.windows.filter(x => x !== window)
+            if (this.lastFocusedWindow === window) {
+                this.lastFocusedWindow = null
+            }
+            cleanupWindowResources()
             if (!this.windows.some(x => x.isMainWindow)) {
                 this.windows[0]?.makeMain()
                 this.windows[0]?.present()
             }
+            if (!this.windows.length && process.platform === 'darwin') {
+                // Rebind macOS menu actions so they do not target a destroyed WebContents.
+                this.setupMenu()
+                this.restoreDefaultDockMenu()
+            }
+            this.syncTrayState()
             this.refreshDockIcon()
         })
         if (process.platform === 'darwin') {
@@ -293,6 +367,16 @@ export class Application {
         this.tray = null
     }
 
+    private syncTrayState (): void {
+        const liveWindows = this.windows.filter(w => !w.isDestroyed())
+        const anyVisible = liveWindows.some(w => w.isVisible())
+        if (!liveWindows.length || anyVisible) {
+            this.disableTray()
+        } else {
+            this.enableTray()
+        }
+    }
+
     hasWindows (): boolean {
         return !!this.windows.length
     }
@@ -300,7 +384,7 @@ export class Application {
     private shouldRegisterGlobalHotkeys (): boolean {
         const hotkeyMode = this.configStore.hacks?.globalHotkey
         if (hotkeyMode != null) {
-            return !hotkeyMode
+            return Boolean(hotkeyMode)
         }
 
         if (process.platform !== 'linux' || !this.isWaylandSession() || !this.isPlasmaSession()) {
@@ -366,11 +450,17 @@ export class Application {
         // Route CLI commands (e.g. "paste <path>") to the most recently
         // focused window, not the last one created, so the paste lands in the
         // window the user is actually working in.
-        const target = this.lastFocusedWindow ?? this.windows[this.windows.length - 1]
-        target.passCliArguments(argv, cwd, true)
+        const target = this.lastFocusedWindow ?? this.windows.at(-1)
+        if (!target) {
+            return
+        }
+        await target.ready
+        if (!target.isDestroyed()) {
+            target.passCliArguments(argv, cwd, true)
+        }
     }
 
-    private setupMenu () {
+    setupMenu (): void {
         const template: MenuItemConstructorOptions[] = [
             {
                 label: 'Application',
@@ -384,7 +474,7 @@ export class Application {
                             if (!this.hasWindows()) {
                                 await this.newWindow()
                             }
-                            this.windows[0].send('host:preferences-menu')
+                            this.windows[0]?.send('host:preferences-menu')
                         },
                     },
                     { type: 'separator' },

@@ -29,6 +29,12 @@ export abstract class HostWindowService {
     abstract close (): void
 
     // eslint-disable-next-line @typescript-eslint/no-empty-function
+    ackCloseRequest (): void { }
+
+    // eslint-disable-next-line @typescript-eslint/no-empty-function
+    cancelCloseRequest (): void { }
+
+    // eslint-disable-next-line @typescript-eslint/no-empty-function
     openDevTools (): void { }
 
     // eslint-disable-next-line @typescript-eslint/no-empty-function

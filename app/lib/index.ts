@@ -1,7 +1,7 @@
 // Registers main-process error logging - must be first so it catches import-time errors
 import { logMainError } from './errors'
 
-import { app, ipcMain, Menu, dialog, crashReporter, screen } from 'electron'
+import { app, ipcMain, dialog, crashReporter, screen } from 'electron'
 
 // set userData Path on portable version
 import './portable'
@@ -20,7 +20,11 @@ import { setupNativeDrag } from './nativeDrag'
 import electronDebug from 'electron-debug'
 import { loadConfig } from './config'
 
-const argv = parseArgs(process.argv, process.cwd())
+const argv = parseArgs(process.argv, process.cwd()) ?? {}
+
+if (argv.help || argv.version) {
+    app.exit(0)
+}
 
 // eslint-disable-next-line @typescript-eslint/init-declarations
 let configStore: any
@@ -34,6 +38,11 @@ try {
 
 process.mainModule = module
 
+if (!app.requestSingleInstanceLock()) {
+    app.quit()
+    app.exit(0)
+}
+
 const application = new Application(configStore)
 
 // Register tabby:// URL scheme
@@ -46,30 +55,38 @@ if (process.defaultApp) {
 }
 
 ipcMain.on('app:new-window', async (_event, payload) => {
-    // The window is ALWAYS new: drops into an existing window travel through
-    // the native drop handlers instead, and a release point that merely sits
-    // within the bounds of a COVERED window must never silently re-home the
-    // workspace into it (the detach would look like nothing happened).
-    const options = payload?.x != null && payload?.y != null
-        // Detach placement: open the workspace's window at the release point,
-        // with its top-left clamped into the display that point sits on (vscode
-        // maybeCreateAuxiliaryEditorPartAt parity) — the explicit placement
-        // skips the persisted-bounds off-screen recalculation, so an edge
-        // release would otherwise half-leave the screen.
-        ? (() => {
-            const point = { x: payload.x, y: payload.y }
-            const workArea = screen.getDisplayNearestPoint(point).workArea
-            return {
-                x: Math.max(point.x, workArea.x),
-                y: Math.max(point.y, workArea.y),
-            }
-        })()
-        : undefined
-    const window = await application.newWindow(options)
-    if (payload?.recoveryToken) {
-        // Deliver a workspace recovery token so the fresh window can rebuild
-        // the dragged-out workspace (drag-out detach / move-to-window).
-        window.send('window:open-recovery-token', payload.recoveryToken)
+    try {
+        // The window is ALWAYS new: drops into an existing window travel through
+        // the native drop handlers instead, and a release point that merely sits
+        // within the bounds of a COVERED window must never silently re-home the
+        // workspace into it (the detach would look like nothing happened).
+        const options = payload?.x != null && payload?.y != null
+            // Detach placement: open the workspace's window at the release point,
+            // with its top-left clamped into the display that point sits on (vscode
+            // maybeCreateAuxiliaryEditorPartAt parity) — the explicit placement
+            // skips the persisted-bounds off-screen recalculation, so an edge
+            // release would otherwise half-leave the screen.
+            ? (() => {
+                const point = { x: payload.x, y: payload.y }
+                const workArea = screen.getDisplayNearestPoint(point).workArea
+                const minVisibleWidth = Math.min(400, workArea.width)
+                const minVisibleHeight = Math.min(200, workArea.height)
+                const maxX = Math.max(workArea.x, workArea.x + workArea.width - minVisibleWidth)
+                const maxY = Math.max(workArea.y, workArea.y + workArea.height - minVisibleHeight)
+                return {
+                    x: Math.min(Math.max(Math.round(point.x), workArea.x), maxX),
+                    y: Math.min(Math.max(Math.round(point.y), workArea.y), maxY),
+                }
+            })()
+            : undefined
+        const window = await application.newWindow(options)
+        if (payload?.recoveryToken) {
+            // Deliver a workspace recovery token so the fresh window can rebuild
+            // the dragged-out workspace (drag-out detach / move-to-window).
+            window.send('window:open-recovery-token', payload.recoveryToken)
+        }
+    } catch (err) {
+        logMainError('Failed to create window', err)
     }
 })
 
@@ -77,7 +94,10 @@ ipcMain.on('app:new-window', async (_event, payload) => {
 setupNativeDrag()
 
 process.on('uncaughtException', err => {
-    application.broadcast('uncaughtException', err)
+    const serialized = err instanceof Error
+        ? { name: err.name, message: err.message, stack: err.stack }
+        : { message: String(err) }
+    application.broadcast('uncaughtException', serialized)
 })
 
 if (argv.d) {
@@ -89,10 +109,14 @@ if (argv.d) {
 }
 
 app.on('activate', async () => {
-    if (!application.hasWindows()) {
-        application.newWindow()
-    } else {
-        application.focus()
+    try {
+        if (!application.hasWindows()) {
+            await application.newWindow()
+        } else {
+            application.focus()
+        }
+    } catch (err) {
+        logMainError('Failed to activate window', err)
     }
 })
 
@@ -100,22 +124,24 @@ app.on('activate', async () => {
 app.on('open-url', async (event, url) => {
     event.preventDefault()
     console.log('Received open-url event:', url)
-    if (!application.hasWindows()) {
-        process.argv.push(url)
-    } else {
-        await app.whenReady()
-        application.handleSecondInstance([url], process.cwd())
+    try {
+        if (!app.isReady()) {
+            process.argv.push(url)
+        } else {
+            await application.handleSecondInstance([url], process.cwd())
+        }
+    } catch (err) {
+        logMainError('Failed to handle open-url', err)
     }
 })
 
 app.on('second-instance', async (_event, newArgv, cwd) => {
-    application.handleSecondInstance(newArgv, cwd)
+    try {
+        await application.handleSecondInstance(newArgv, cwd)
+    } catch (err) {
+        logMainError('Failed to handle second-instance', err)
+    }
 })
-
-if (!app.requestSingleInstanceLock()) {
-    app.quit()
-    app.exit(0)
-}
 
 app.on('ready', async () => {
     // Dev-only native crash capture (set TABBY_CRASH_DUMPS=1): writes crashpad
@@ -127,14 +153,7 @@ app.on('ready', async () => {
     }
 
     if (process.platform === 'darwin') {
-        app.dock.setMenu(Menu.buildFromTemplate([
-            {
-                label: 'New window',
-                click: () => {
-                    void application.newWindow()
-                },
-            },
-        ]))
+        application.restoreDefaultDockMenu()
     }
 
     try {

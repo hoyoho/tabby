@@ -22,8 +22,11 @@ export class DropZoneDirective implements AfterViewInit {
                 this.dropHint.className = 'drop-zone-hint'
                 this.dropHint.innerHTML = require('./dropZone.directive.pug')
                 this.el.nativeElement.appendChild(this.dropHint)
+                const hint = this.dropHint
                 setTimeout(() => {
-                    this.dropHint!.classList.add('visible')
+                    if (this.dropHint === hint) {
+                        hint.classList.add('visible')
+                    }
                 })
             }
         })

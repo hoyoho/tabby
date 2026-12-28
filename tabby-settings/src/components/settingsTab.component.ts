@@ -138,6 +138,7 @@ export class SettingsTabComponent extends TopLevelTab {
 
     ngOnDestroy () {
         this.config.save()
+        super.ngOnDestroy()
     }
 
     restartApp () {

@@ -107,7 +107,7 @@ export interface PaneDragHost {
      *  clean up. */
     commitLiveReorder: (pane: Pane) => void
     /** Restore the pane's tab strip DOM to its pre-drag order and clean up. */
-    cancelLiveReorder: (pane: Pane) => void
+    cancelLiveReorder: (pane: Pane, rebuildView?: boolean) => void
     /** Client rect of the workspace's host element, or null if unavailable. */
     hostRect: () => { left: number, top: number, width: number, height: number }|null
 
@@ -160,17 +160,33 @@ export const TABBY_WORKSPACE_DRAG_MIME = 'application/x-tabby-workspace'
 // ----------------------------------------------------------------------------
 
 const DRAGGED_OVER_CHANNEL = 'tabby-workspace-dragged-over'
+const WINDOW_DRAG_ID = generateDragId()
 
-let draggedOver = false
+const draggedOverWindows = new Set<string>()
 let draggedOverChannel: BroadcastChannel|null = null
 
-function setDraggedOver (value: boolean, broadcast: boolean): void {
-    if (draggedOver === value) {
+function updateDraggedOver (windowId: string, value: boolean, broadcast: boolean): void {
+    const had = draggedOverWindows.has(windowId)
+    if (had === value) {
         return
     }
-    draggedOver = value
+    if (value) {
+        draggedOverWindows.add(windowId)
+    } else {
+        draggedOverWindows.delete(windowId)
+    }
     if (broadcast) {
-        draggedOverChannel?.postMessage(value)
+        draggedOverChannel?.postMessage({ windowId, over: value })
+    }
+}
+
+function clearAllDraggedOver (broadcast: boolean): void {
+    if (!draggedOverWindows.size && !broadcast) {
+        return
+    }
+    draggedOverWindows.clear()
+    if (broadcast) {
+        draggedOverChannel?.postMessage({ reset: true })
     }
 }
 
@@ -181,23 +197,49 @@ export function setupWorkspaceDraggedOverTracking (): void {
     }
     try {
         draggedOverChannel = new BroadcastChannel(DRAGGED_OVER_CHANNEL)
-        draggedOverChannel.onmessage = event => setDraggedOver(event.data === true, false)
+        draggedOverChannel.onmessage = event => {
+            const msg = event.data
+            if (msg && typeof msg === 'object') {
+                if (msg.reset) {
+                    clearAllDraggedOver(false)
+                } else if (typeof msg.windowId === 'string') {
+                    updateDraggedOver(msg.windowId, msg.over === true, false)
+                }
+            }
+        }
     } catch {
         draggedOverChannel = null
     }
-    window.addEventListener('dragover', () => setDraggedOver(true, true), true)
-    // Only leaving the DOCUMENT clears the flag — inter-element transitions
-    // fire dragleave too, and the next dragover immediately re-sets it.
+    window.addEventListener('dragstart', () => clearAllDraggedOver(true), true)
+    window.addEventListener('dragover', () => updateDraggedOver(WINDOW_DRAG_ID, true, true), true)
+    // Clear on bubble-phase dragend (AFTER TabHeaderComponent's @HostListener
+    // reads isWorkspaceDraggedOver() in endWorkspaceNativeDrag) and on
+    // non-workspace drops (e.g. external file drops that never fire dragend
+    // here). Never clear in capture-phase drop/dragend — cross-window drops
+    // fire before source dragend and would race endWorkspaceNativeDrag().
+    window.addEventListener('drop', event => {
+        if (!event.dataTransfer?.types.includes(TABBY_WORKSPACE_DRAG_MIME)) {
+            clearAllDraggedOver(true)
+        }
+    })
+    window.addEventListener('dragend', () => clearAllDraggedOver(true))
+    // Only leaving the DOCUMENT clears THIS window's hover token so a delayed
+    // dragleave from window A cannot wipe window B's active dragover.
     window.addEventListener('dragleave', event => {
         if (dragLeftDocument(event)) {
-            setDraggedOver(false, true)
+            updateDraggedOver(WINDOW_DRAG_ID, false, true)
         }
     }, true)
 }
 
 /** Whether any Tabby window is currently hovered by a native drag. */
 export function isWorkspaceDraggedOver (): boolean {
-    return draggedOver
+    return draggedOverWindows.size > 0
+}
+
+/** Explicitly clears the global dragged-over state after a drag settles. */
+export function resetWorkspaceDraggedOver (): void {
+    clearAllDraggedOver(true)
 }
 
 /** First fully-opaque `background-color` found walking up from `source`. */
@@ -805,7 +847,7 @@ export class PaneDragController {
         // (e.g. dropped outside the window without a dragleave clearing it),
         // restore the DOM and drop the tracking so the next gesture is clean.
         if (this.liveReorderPane) {
-            this.host.cancelLiveReorder(this.liveReorderPane)
+            this.host.cancelLiveReorder(this.liveReorderPane, true)
             this.liveReorderPane = null
         }
         if (!this.state) { return }
@@ -820,7 +862,7 @@ export class PaneDragController {
                 if (this.state === state && !state.committed) {
                     this.cancelState()
                 }
-            }, 3000)
+            }, 15000)
             return
         }
         // Dropped on nothing (desktop / rejected): keep the session here.
@@ -856,7 +898,7 @@ export class PaneDragController {
         this.removeDragEndFallback()
         this.resetDropPreview()
         if (this.liveReorderPane) {
-            this.host.cancelLiveReorder(this.liveReorderPane)
+            this.host.cancelLiveReorder(this.liveReorderPane, true)
             this.liveReorderPane = null
         }
         state.committedSub.unsubscribe()

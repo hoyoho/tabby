@@ -11,6 +11,7 @@ import {
     session,
     shell,
     type MenuItemConstructorOptions,
+    type RelaunchOptions,
     type WebContents,
 } from 'electron'
 import type { Application } from './app'
@@ -47,6 +48,8 @@ function hydrateMenuTemplate (items: SerializedMenuItem[], sender: WebContents):
 export class HostBridge {
     private app!: Application
     private powerSaveBlockers = new Map<number, Set<number>>()
+    private appMenuOwnerId: number|null = null
+    private dockMenuOwnerId: number|null = null
     private initialized = false
 
     init (application: Application): void {
@@ -61,7 +64,11 @@ export class HostBridge {
         })
 
         ipcMain.on('app:get-path', (event, name) => {
-            event.returnValue = app.getPath(name)
+            try {
+                event.returnValue = app.getPath(name)
+            } catch {
+                event.returnValue = ''
+            }
         })
 
         ipcMain.on('app:get-app-path', event => {
@@ -73,16 +80,33 @@ export class HostBridge {
         })
 
         ipcMain.on('app:exit', (_event, code = 0) => {
+            // app.exit() bypasses Electron's will-quit event, so tear down
+            // main-process sessions and host resources explicitly first.
+            this.app.destroyAllResources()
             app.exit(code)
         })
 
         ipcMain.on('app:relaunch', (_event, options) => {
-            app.relaunch(options)
+            const safeOptions: RelaunchOptions = {}
+            if (options && typeof options === 'object') {
+                if (Array.isArray(options.args)) {
+                    safeOptions.args = options.args.map((x: unknown) => String(x))
+                }
+                if (
+                    typeof options.execPath === 'string' &&
+                    (options.execPath === process.execPath || options.execPath === process.env.PORTABLE_EXECUTABLE_FILE)
+                ) {
+                    safeOptions.execPath = options.execPath
+                }
+            }
+            app.relaunch(Object.keys(safeOptions).length ? safeOptions : undefined)
         })
 
         ipcMain.on('app:set-jump-list', (_event, categories) => {
-            if (process.platform === 'win32') {
-                app.setJumpList(categories)
+            if (process.platform === 'win32' && Array.isArray(categories)) {
+                try {
+                    app.setJumpList(categories)
+                } catch { /* ignore blocked/invalid jump list updates */ }
             }
         })
 
@@ -112,32 +136,57 @@ export class HostBridge {
         })
 
         ipcMain.on('dialog:show-open-sync', (event, options) => {
-            const win = BrowserWindow.fromWebContents(event.sender)
-            event.returnValue = (win && !win.isDestroyed() ? dialog.showOpenDialogSync(win, options) : dialog.showOpenDialogSync(options)) ?? null
+            try {
+                const win = BrowserWindow.fromWebContents(event.sender)
+                event.returnValue = (win && !win.isDestroyed() ? dialog.showOpenDialogSync(win, options) : dialog.showOpenDialogSync(options)) ?? null
+            } catch {
+                event.returnValue = null
+            }
         })
 
         ipcMain.on('menu:popup', (event, template: SerializedMenuItem[], menuToken: string) => {
             const sender = event.sender
-            const win = BrowserWindow.fromWebContents(sender)
-            const menu = Menu.buildFromTemplate(hydrateMenuTemplate(template, sender))
-            menu.popup({
-                window: win && !win.isDestroyed() ? win : undefined,
-                callback: () => {
-                    if (!sender.isDestroyed()) {
-                        sender.send('menu:closed', menuToken)
-                    }
-                },
-            })
+            const notifyClosed = () => {
+                if (!sender.isDestroyed()) {
+                    sender.send('menu:closed', menuToken)
+                }
+            }
+            try {
+                if (!Array.isArray(template)) {
+                    notifyClosed()
+                    return
+                }
+                const win = BrowserWindow.fromWebContents(sender)
+                const menu = Menu.buildFromTemplate(hydrateMenuTemplate(template, sender))
+                menu.popup({
+                    window: win && !win.isDestroyed() ? win : undefined,
+                    callback: notifyClosed,
+                })
+            } catch {
+                notifyClosed()
+            }
         })
 
         ipcMain.on('menu:set-application-menu', (event, template: SerializedMenuItem[]) => {
-            Menu.setApplicationMenu(Menu.buildFromTemplate(hydrateMenuTemplate(template, event.sender)))
+            if (!Array.isArray(template)) {
+                return
+            }
+            try {
+                const menu = Menu.buildFromTemplate(hydrateMenuTemplate(template, event.sender))
+                Menu.setApplicationMenu(menu)
+                this.appMenuOwnerId = event.sender.id
+            } catch { /* ignore invalid menu templates */ }
         })
 
         ipcMain.on('menu:set-dock-menu', (event, template: SerializedMenuItem[]) => {
-            if (process.platform === 'darwin') {
-                app.dock?.setMenu(Menu.buildFromTemplate(hydrateMenuTemplate(template, event.sender)))
+            if (process.platform !== 'darwin' || !Array.isArray(template)) {
+                return
             }
+            try {
+                const menu = Menu.buildFromTemplate(hydrateMenuTemplate(template, event.sender))
+                app.dock?.setMenu(menu)
+                this.dockMenuOwnerId = event.sender.id
+            } catch { /* ignore invalid dock menu templates */ }
         })
 
         ipcMain.on('screen:get-primary-display', event => {
@@ -149,11 +198,19 @@ export class HostBridge {
         })
 
         ipcMain.on('screen:get-display-matching', (event, rect) => {
-            event.returnValue = screen.getDisplayMatching(rect)
+            try {
+                event.returnValue = screen.getDisplayMatching(rect)
+            } catch {
+                event.returnValue = screen.getPrimaryDisplay()
+            }
         })
 
         ipcMain.on('screen:get-display-nearest-point', (event, point) => {
-            event.returnValue = screen.getDisplayNearestPoint(point)
+            try {
+                event.returnValue = screen.getDisplayNearestPoint(point)
+            } catch {
+                event.returnValue = screen.getPrimaryDisplay()
+            }
         })
 
         ipcMain.on('native-theme:should-use-dark-colors', event => {
@@ -165,18 +222,24 @@ export class HostBridge {
         })
 
         ipcMain.on('power-save-blocker:start', (event, type) => {
-            const id = powerSaveBlocker.start(type)
-            let set = this.powerSaveBlockers.get(event.sender.id)
-            if (!set) {
-                set = new Set<number>()
-                this.powerSaveBlockers.set(event.sender.id, set)
+            try {
+                const id = powerSaveBlocker.start(type)
+                let set = this.powerSaveBlockers.get(event.sender.id)
+                if (!set) {
+                    set = new Set<number>()
+                    this.powerSaveBlockers.set(event.sender.id, set)
+                }
+                set.add(id)
+                event.returnValue = id
+            } catch {
+                event.returnValue = -1
             }
-            set.add(id)
-            event.returnValue = id
         })
 
         ipcMain.on('power-save-blocker:stop', (event, id: number) => {
-            this.powerSaveBlockers.get(event.sender.id)?.delete(id)
+            if (!this.powerSaveBlockers.get(event.sender.id)?.delete(id)) {
+                return
+            }
             try {
                 if (powerSaveBlocker.isStarted(id)) {
                     powerSaveBlocker.stop(id)
@@ -196,17 +259,52 @@ export class HostBridge {
             event.returnValue = session.defaultSession.listenerCount('will-download') > 0
         })
 
+        ipcMain.on('window-get-state', event => {
+            try {
+                const win = BrowserWindow.fromWebContents(event.sender)
+                if (!win || win.isDestroyed()) {
+                    event.returnValue = null
+                    return
+                }
+                event.returnValue = {
+                    isMaximized: win.isMaximized(),
+                    isFocused: win.isFocused(),
+                    isDestroyed: false,
+                    bounds: win.getBounds(),
+                    position: win.getPosition(),
+                    minimumSize: win.getMinimumSize(),
+                }
+            } catch {
+                event.returnValue = null
+            }
+        })
+
         ipcMain.on('window:start-drag', (event, file: string, iconDataUrl: string) => {
-            if (!event.sender.isDestroyed()) {
+            if (event.sender.isDestroyed() || typeof file !== 'string' || typeof iconDataUrl !== 'string') {
+                return
+            }
+            try {
                 event.sender.startDrag({
                     file,
                     icon: nativeImage.createFromDataURL(iconDataUrl),
                 })
-            }
+            } catch { /* ignore invalid drag payloads */ }
         })
     }
 
     windowClosed (webContentsId: number): void {
+        if (this.appMenuOwnerId === webContentsId) {
+            this.appMenuOwnerId = null
+            if (process.platform === 'darwin') {
+                this.app.setupMenu()
+            }
+        }
+        if (this.dockMenuOwnerId === webContentsId) {
+            this.dockMenuOwnerId = null
+            if (process.platform === 'darwin') {
+                this.app.rebindDockMenu(webContentsId)
+            }
+        }
         const ids = this.powerSaveBlockers.get(webContentsId)
         if (!ids) {
             return
@@ -222,8 +320,17 @@ export class HostBridge {
     }
 
     destroyAll (): void {
-        for (const webContentsId of [...this.powerSaveBlockers.keys()]) {
-            this.windowClosed(webContentsId)
+        this.appMenuOwnerId = null
+        this.dockMenuOwnerId = null
+        for (const ids of this.powerSaveBlockers.values()) {
+            for (const id of ids) {
+                try {
+                    if (powerSaveBlocker.isStarted(id)) {
+                        powerSaveBlocker.stop(id)
+                    }
+                } catch { /* ignore */ }
+            }
         }
+        this.powerSaveBlockers.clear()
     }
 }

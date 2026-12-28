@@ -15,7 +15,7 @@ import { HostAppService } from '../api/hostApp'
 import { ConfigService } from './config.service'
 import { TabRecoveryService } from './tabRecovery.service'
 import { TabsService, NewTabParameters } from './tabs.service'
-import { TABBY_DRAG_MIME, TABBY_WORKSPACE_DRAG_MIME, NativeDragPayload, WorkspaceDragPayload, isWorkspaceDraggedOver, setupWorkspaceDraggedOverTracking, dragLeftDocument, generateDragId, removeDragImageClones } from '../components/workspace.dragDrop'
+import { TABBY_DRAG_MIME, TABBY_WORKSPACE_DRAG_MIME, NativeDragPayload, WorkspaceDragPayload, isWorkspaceDraggedOver, resetWorkspaceDraggedOver, setupWorkspaceDraggedOverTracking, dragLeftDocument, generateDragId, removeDragImageClones } from '../components/workspace.dragDrop'
 
 const WORKSPACE_TRANSFER_TIMEOUT = 15000
 
@@ -270,21 +270,40 @@ export class AppService {
                 source?.resolveOwnDrop(e)
                 return
             }
-            // Foreign drag: restore into the active workspace (or a fresh one
-            // when the active tab hosts no workspace).
+            // Foreign drag: if dropped onto a specific workspace tab header in
+            // the tab bar, route to that workspace (matching the dragover
+            // preview); otherwise restore into the active workspace (or a fresh
+            // one when the active tab hosts no workspace).
             payload.savedState = this.hostApp.nativeDragState(payload.dragId)
+            const hoveredWorkspace = (() => {
+                const headers = document.querySelectorAll('.tab-bar tab-header')
+                if (headers.length !== this.tabs.length) { return null }
+                for (let i = 0; i < this.tabs.length; i++) {
+                    const candidate = this.tabs[i]
+                    if (!(candidate instanceof WorkspaceComponent)) { continue }
+                    const rect = (headers[i] as HTMLElement).getBoundingClientRect()
+                    if (e.clientX >= rect.left && e.clientX <= rect.right && e.clientY >= rect.top && e.clientY <= rect.bottom) {
+                        return candidate
+                    }
+                }
+                return null
+            })()
             void (async () => {
+                const existingTarget = hoveredWorkspace ?? (this._activeTab instanceof WorkspaceComponent ? this._activeTab : null)
+                const createdWorkspace = !existingTarget
+                const target = existingTarget ?? this.createWorkspaceTab()
+                let restored = false
                 try {
-                    const target = this._activeTab instanceof WorkspaceComponent
-                        ? this._activeTab
-                        : this.createWorkspaceTab()
-                    const restored = await target.acceptProfileIntoWorkspace(payload, e.clientX, e.clientY)
+                    restored = await target.acceptProfileIntoWorkspace(payload, e.clientX, e.clientY)
                     if (restored) {
-                        this.hostApp.nativeDragAccepted(payload.dragId)
                         this.hostWindow.bringToFront()
                     }
                 } catch (err) {
                     console.error('Cross-window drop restore failed:', err)
+                } finally {
+                    if (!restored && createdWorkspace && !target.getAllTabs().length) {
+                        target.destroy()
+                    }
                 }
             })()
         })
@@ -669,10 +688,12 @@ export class AppService {
                 if (result) {
                     // Emit before pinning so the window title picks it up
                     tab.setTitle(result)
+                    tab.customTitle = result
                 } else {
+                    // Clear customTitle first so updateTitle() does not bail out on the old pin
+                    tab.customTitle = ''
                     tab.updateTitle()
                 }
-                tab.customTitle = result
             } else {
                 tab.setTitle(result)
                 tab.customTitle = result
@@ -898,7 +919,9 @@ export class AppService {
         const drag = this.workspaceNativeDrag
         if (!drag || drag.tab !== tab) { return }
         drag.gesture?.unsubscribe()
-        if (isWorkspaceDraggedOver()) {
+        const draggedOver = isWorkspaceDraggedOver()
+        resetWorkspaceDraggedOver()
+        if (draggedOver) {
             if (dropEffect === 'move') {
                 this.waitForWorkspaceReceiver(drag)
             } else {
@@ -1091,9 +1114,16 @@ export class AppService {
                 )
                 if (!committed) { return false }
             } finally {
-                if (!committed && this.tabs.includes(tab)) {
-                    tab.keepAllSessionsAlive(true)
-                    tab.destroy()
+                if (!committed) {
+                    try {
+                        this.hostApp.cancelWorkspaceTransfer(dragId)
+                    } catch {
+                        // ignore IPC failure so provisional cleanup always runs
+                    }
+                    if (this.tabs.includes(tab)) {
+                        tab.keepAllSessionsAlive(true)
+                        tab.destroy()
+                    }
                 }
             }
             // VSCode parity: a cross-window drop RAISES the receiving window —
@@ -1175,7 +1205,7 @@ export class AppService {
             return null
         }
 
-        const token = await this.tabRecovery.getFullRecoveryToken(tab, { includeState: true, accurateWorkingDirectory: true })
+        const token = await this.tabRecovery.getFullRecoveryToken(tab, { includeState: false, accurateWorkingDirectory: true })
         if (!token) {
             return null
         }
@@ -1208,6 +1238,9 @@ export class AppService {
     }
 
     async closeWindow (): Promise<void> {
+        // Tell the main process the renderer is alive and handling the close so
+        // its crash-recovery force-close timer won't kill an open confirmation modal.
+        this.hostWindow.ackCloseRequest()
         // Snapshot the tabs while still enabled; disabling first would make
         // the save a no-op (saveTabs gates on `enabled`).
         await this.tabRecovery.saveTabs(this.tabs)
@@ -1216,6 +1249,7 @@ export class AppService {
             this.hostWindow.close()
         } else {
             this.tabRecovery.enabled = true
+            this.hostWindow.cancelCloseRequest()
         }
     }
 
@@ -1242,7 +1276,9 @@ export class AppService {
     }
 
     stopObservingTabCompletion (tab: BaseTabComponent): void {
+        const observer = this.completionObservers.get(tab)
         this.completionObservers.delete(tab)
+        observer?.stop()
     }
 
     explodeTab (tab: WorkspaceComponent): WorkspaceComponent[] {

@@ -87,8 +87,16 @@ export class ElectronHostAppService extends HostAppService {
         this.electron.ipcRenderer.send('app:native-drag-state-update', dragId, state)
     }
 
-    nativeDragAccepted (dragId: string): void {
-        this.electron.ipcRenderer.send('app:native-drag-accepted', dragId)
+    override claimNativeDrag (dragId: string): boolean {
+        return this.electron.ipcRenderer.sendSync('app:native-drag-claim', dragId) ?? false
+    }
+
+    override releaseNativeDrag (dragId: string): void {
+        this.electron.ipcRenderer.send('app:native-drag-release', dragId)
+    }
+
+    nativeDragAccepted (dragId: string): boolean {
+        return this.electron.ipcRenderer.sendSync('app:native-drag-accepted', dragId) ?? false
     }
 
     requestWorkspaceTransfer (dragId: string): Promise<boolean> {
@@ -97,6 +105,10 @@ export class ElectronHostAppService extends HostAppService {
 
     confirmWorkspaceTransfer (dragId: string): boolean {
         return this.electron.ipcRenderer.sendSync('app:workspace-transfer-confirm', dragId)
+    }
+
+    override cancelWorkspaceTransfer (dragId: string): void {
+        this.electron.ipcRenderer.send('app:workspace-transfer-cancel', dragId)
     }
 
     getCursorScreenPoint (): { x: number, y: number }|null {
@@ -116,9 +128,9 @@ export class ElectronHostAppService extends HostAppService {
         if (isPortable) {
             this.electron.app.relaunch({ execPath: process.env.PORTABLE_EXECUTABLE_FILE })
         } else {
-            let args: string[] = []
-            if (this.platform === Platform.Linux) {
-                args = ['--no-sandbox']
+            const args: string[] = []
+            if (this.platform === Platform.Linux && process.argv.includes('--no-sandbox')) {
+                args.push('--no-sandbox')
             }
             this.electron.app.relaunch({ args })
         }
