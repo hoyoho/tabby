@@ -31,7 +31,7 @@ export class HotkeysService {
      */
     get hotkey$ (): Observable<string> {
         return this._hotkey.pipe(filter(() => {
-            return document.querySelectorAll('input:focus').length === 0
+            return document.querySelectorAll('input:focus, textarea:focus:not(.xterm-helper-textarea), [contenteditable]:not([contenteditable="false"]):focus').length === 0
         }))
     }
 
@@ -71,6 +71,7 @@ export class HotkeysService {
     private recognitionPhase = true
     private suppressNextKeyupKeystroke = false
     private lastEventTimestamp = 0
+    private lastMatchedEventTimestamp = -1
     private lastWheelTimestamp: number|null = null
 
     private constructor (
@@ -93,7 +94,7 @@ export class HotkeysService {
                     }
                     this._keyEvent.next(event)
                     this.pushKeyEvent(eventType, event)
-                    if (hostApp.platform === Platform.Web && this.matchActiveHotkey(true) !== null) {
+                    if (hostApp.platform === Platform.Web && (this.wasEventMatched(event) || this.matchActiveHotkey(true) !== null)) {
                         event.preventDefault()
                         event.stopPropagation()
                     }
@@ -175,10 +176,7 @@ export class HotkeysService {
             const keystroke = getKeystrokeName([...this.pressedKeys])
             if (!shouldSuppressKeystroke && keystroke && this.recognitionPhase) {
                 this._keystroke.next(keystroke)
-                this.lastKeystrokes.push({
-                    keystroke,
-                    time: performance.now(),
-                })
+                this.recordKeystroke(keystroke)
                 this.recognitionPhase = false
             }
             this.pressedKeys.clear()
@@ -190,10 +188,6 @@ export class HotkeysService {
             this.addPressedKey(keyName, eventData)
             const keystroke = getKeystrokeName([...this.pressedKeys])
             this._keystroke.next(keystroke)
-            this.lastKeystrokes.push({
-                keystroke,
-                time: performance.now(),
-            })
             this.pressedKeystroke = keystroke
             this.recognitionPhase = true
             this.suppressNextKeyupKeystroke = true
@@ -203,6 +197,12 @@ export class HotkeysService {
             this.pressedKeystroke = getKeystrokeName([...this.pressedKeys])
         } else {
             this.pressedKeystroke = null
+        }
+
+        // Capture partial/full match BEFORE matchActiveHotkey() clears chords
+        // or macOS Cmd+<key> synthesizes a recursive keyup that clears state.
+        if (this.matchActiveHotkey(true) !== null) {
+            this.lastMatchedEventTimestamp = nativeEvent.timeStamp
         }
 
         const matched = this.matchActiveHotkey()
@@ -229,6 +229,9 @@ export class HotkeysService {
         }
 
         if (eventName === 'wheel' || eventName === 'mousedown') {
+            if (!matched && this.pressedKeystroke) {
+                this.recordKeystroke(this.pressedKeystroke)
+            }
             this.recognitionPhase = false
             this.pressedKeys.clear()
             this.pressedKeyTimestamps.clear()
@@ -238,10 +241,33 @@ export class HotkeysService {
         this.lastEventTimestamp = nativeEvent.timeStamp
     }
 
+    private pruneLastKeystrokes (): void {
+        const cutoff = performance.now() - 5000
+        if (this.lastKeystrokes.length) {
+            this.lastKeystrokes = this.lastKeystrokes.filter(x => x.time >= cutoff)
+            if (this.lastKeystrokes.length > 20) {
+                this.lastKeystrokes = this.lastKeystrokes.slice(-20)
+            }
+        }
+    }
+
+    private recordKeystroke (keystroke: string): void {
+        this.pruneLastKeystrokes()
+        this.lastKeystrokes.push({
+            keystroke,
+            time: performance.now(),
+        })
+    }
+
+    wasEventMatched (nativeEvent: Pick<Event, 'timeStamp'>): boolean {
+        return nativeEvent.timeStamp !== 0 && nativeEvent.timeStamp === this.lastMatchedEventTimestamp
+    }
+
     getCurrentKeystrokes (): Keystroke[] {
         if (!this.pressedKeystroke) {
             return []
         }
+        this.pruneLastKeystrokes()
         return [...this.lastKeystrokes.map(x => x.keystroke), this.pressedKeystroke]
     }
 
@@ -256,34 +282,17 @@ export class HotkeysService {
 
         const currentSequence = this.getCurrentKeystrokes()
 
+        const currentLower = currentSequence.map(x => x.toLowerCase())
+
         const config = this.getHotkeysConfig()
         for (const id in config) {
             for (const sequence of config[id]) {
-                if (currentSequence.length < sequence.length) {
+                if (!sequence.length) {
                     continue
                 }
-                if (sequence[sequence.length - 1] !== this.pressedKeystroke) {
-                    continue
-                }
-
-                let lastIndex = 0
-                let matched = true
-                for (const item of sequence) {
-                    const nextOffset = currentSequence.slice(lastIndex).findIndex(
-                        x => x.toLowerCase() === item.toLowerCase(),
-                    )
-                    if (nextOffset === -1) {
-                        matched = false
-                        break
-                    }
-                    lastIndex += nextOffset
-                }
-
-                if (partial ? lastIndex > 0 : matched) {
-                    matches.push({
-                        id,
-                        sequence,
-                    })
+                const seqLower = sequence.map(x => x.toLowerCase())
+                if (this.sequenceMatches(currentLower, seqLower, partial)) {
+                    matches.push({ id, sequence })
                 }
             }
         }
@@ -292,10 +301,37 @@ export class HotkeysService {
         if (!matches.length) {
             return null
         }
-        if (matches[0].sequence.length > 1) {
+        if (!partial && matches[0].sequence.length > 1) {
             this.clearCurrentKeystrokes()
         }
         return matches[0].id
+    }
+
+    private sequenceMatches (currentLower: string[], seqLower: string[], partial: boolean): boolean {
+        if (!partial) {
+            if (currentLower.length < seqLower.length) {
+                return false
+            }
+            const offset = currentLower.length - seqLower.length
+            return seqLower.every((item, i) => currentLower[offset + i] === item)
+        }
+        // Match either a complete chord suffix or a contiguous prefix of this
+        // chord ending at the current keystroke.
+        const maxLen = Math.min(currentLower.length, seqLower.length)
+        for (let len = maxLen; len >= 1; len--) {
+            const offset = currentLower.length - len
+            let ok = true
+            for (let i = 0; i < len; i++) {
+                if (currentLower[offset + i] !== seqLower[i]) {
+                    ok = false
+                    break
+                }
+            }
+            if (ok) {
+                return true
+            }
+        }
+        return false
     }
 
     clearCurrentKeystrokes (): void {
@@ -311,7 +347,7 @@ export class HotkeysService {
     }
 
     enable (): void {
-        this.disabledLevel--
+        this.disabledLevel = Math.max(0, this.disabledLevel - 1)
     }
 
     disable (): void {
@@ -328,7 +364,7 @@ export class HotkeysService {
                 this.config.enabledServices(this.hotkeyProviders)
                     .map(async x => x.provide()),
             )
-        ).reduce((a, b) => a.concat(b))
+        ).reduce((a, b) => a.concat(b), [])
     }
 
     private updateModifiers (event: KeyEventData) {

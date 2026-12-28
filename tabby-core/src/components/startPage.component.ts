@@ -1,8 +1,9 @@
 import { Component } from '@angular/core'
-import { DomSanitizer } from '@angular/platform-browser'
+import { DomSanitizer, SafeHtml } from '@angular/platform-browser'
 import { HomeBaseService } from '../services/homeBase.service'
 import { Action, ActionSurface } from '../api/action'
 import { ActionRegistry } from '../services/action.service'
+import { sanitizeIconHTML } from './profileIcon.component'
 
 /** @hidden */
 @Component({
@@ -12,6 +13,7 @@ import { ActionRegistry } from '../services/action.service'
 })
 export class StartPageComponent {
     actions: Action[] = []
+    private sanitizedIconCache = new Map<string, SafeHtml>()
 
     constructor (
         private domSanitizer: DomSanitizer,
@@ -23,8 +25,14 @@ export class StartPageComponent {
         })
     }
 
-    sanitizeIcon (icon?: string): any {
-        return this.domSanitizer.bypassSecurityTrustHtml(icon ?? '')
+    sanitizeIcon (icon?: string): SafeHtml {
+        const key = icon ?? ''
+        let cached = this.sanitizedIconCache.get(key)
+        if (cached === undefined) {
+            cached = this.domSanitizer.bypassSecurityTrustHtml(key ? sanitizeIconHTML(key) : '')
+            this.sanitizedIconCache.set(key, cached)
+        }
+        return cached
     }
 
     runAction (action: Action): void {

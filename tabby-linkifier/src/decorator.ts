@@ -3,6 +3,7 @@ import { ConfigService, PlatformService } from 'tabby-core'
 import { TerminalDecorator, BaseTerminalTabComponent, XTermFrontend } from 'tabby-terminal'
 import { WebLinksAddon } from '@xterm/addon-web-links'
 import { LinkHandler } from './api'
+import { isSafeLocalFileURL } from './handlers'
 
 function parseURL (uri: string): URL|null {
     try {
@@ -38,9 +39,9 @@ export class LinkHighlighterDecorator extends TerminalDecorator {
                 if (!url) {
                     return
                 }
-                // A file: URL with a host is a UNC path - opening it would reach out
-                // over SMB to a server the remote side chose. Only allow local files.
-                const isLocalFile = url.protocol === 'file:' && !url.host
+                // Reject file: URLs that point to a remote host or UNC share
+                // (including file:////host/share and file://\\host\share).
+                const isLocalFile = isSafeLocalFileURL(url)
                 if (!['http:', 'https:'].includes(url.protocol) && !isLocalFile) {
                     return
                 }
@@ -48,21 +49,24 @@ export class LinkHighlighterDecorator extends TerminalDecorator {
             },
         }
 
+        const sortedHandlers = [...this.handlers].sort((a, b) => b.priority - a.priority)
+
         const openLink = async uri => {
-            for (const handler of this.handlers) {
+            for (const handler of sortedHandlers) {
                 if (!handler.fullMatchRegex.test(uri)) {
                     continue
                 }
-                if (!await handler.verify(await handler.convert(uri, tab), tab)) {
+                const converted = await handler.convert(uri, tab)
+                if (!await handler.verify(converted, tab)) {
                     continue
                 }
-                handler.handle(await handler.convert(uri, tab), tab)
+                handler.handle(converted, tab)
                 return
             }
         }
 
         let regex = new RegExp('')
-        const regexSource = this.handlers.map(x => `(${x.regex.source})`).join('|')
+        const regexSource = sortedHandlers.map(x => `(${x.regex.source})`).join('|')
         try {
             regex = new RegExp(regexSource)
             console.debug('Linkifier regexp', regex)

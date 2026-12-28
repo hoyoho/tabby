@@ -355,7 +355,7 @@ export class ConfigProxy<T extends AnyRec> {
     constructor (real: Partial<T>, defaults: T) {
         for (const key in defaults) {
             if (isStructuralMember(defaults[key])) {
-                if (!real[key]) {
+                if (!real[key] || typeof real[key] !== 'object' || Array.isArray(real[key])) {
                     real[key] = {} as any
                 }
                 const proxy = new ConfigProxy(real[key] as any, defaults[key])
@@ -478,7 +478,7 @@ export class ConfigService {
         setTimeout(() => this.init())
         vault.contentChanged$.subscribe(() => {
             this.store.vault = vault.store
-            this.save()
+            void this.save().catch(err => console.error('Failed to persist vault config:', err))
         })
         this.save = serializeFunction(this.save.bind(this))
     }
@@ -517,10 +517,13 @@ export class ConfigService {
         return cleanup(this.defaults)
     }
 
+    private loadFailed = false
+
     async load (): Promise<void> {
         const content = await this.platform.loadConfig()
-        if (content) {
-            this._store = yaml.load(content)
+        const parsed = content ? yaml.load(content) : null
+        if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+            this._store = parsed
         } else {
             this._store = { version: LATEST_VERSION }
         }
@@ -528,18 +531,31 @@ export class ConfigService {
         this.migrate(this._store)
         this.store = new ConfigProxy(this._store, this.defaults)
         this.vault.setStore(this.store.vault)
+        this.loadFailed = false
     }
 
     async save (): Promise<void> {
         await lastValueFrom(this.ready$)
+        if (this.loadFailed) {
+            console.warn('Skipping automatic config save because the initial config failed to parse')
+            return
+        }
         if (!this._store) {
             throw new Error('Cannot save an empty store')
         }
-        // Scrub undefined values
-        let cleanStore = JSON.parse(JSON.stringify(this._store))
-        cleanStore = await this.maybeEncryptConfig(cleanStore)
-        await this.platform.saveConfig(yaml.dump(cleanStore))
+        await this.persistStore(this._store)
         this.emitChange()
+    }
+
+    private async persistStore (store: any): Promise<void> {
+        // Scrub undefined values
+        let cleanStore = JSON.parse(JSON.stringify(store))
+        cleanStore = await this.maybeEncryptConfig(cleanStore)
+        if (cleanStore.encrypted && cleanStore.vault) {
+            // Keep the in-memory store's encrypted vault blob in sync with disk.
+            store.vault = cleanStore.vault
+        }
+        await this.platform.saveConfig(yaml.dump(cleanStore))
     }
 
     /**
@@ -555,10 +571,26 @@ export class ConfigService {
      * Writes config YAML as string
      */
     async writeRaw (data: string): Promise<void> {
-        this._store = yaml.load(data)
-        await this.save()
-        await this.load()
-        this.emitChange()
+        const parsed = yaml.load(data)
+        if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+            throw new Error('Invalid config YAML: expected non-empty mapping object')
+        }
+        const previousStore = this._store
+        const previousProxy = this.store
+        const previousLoadFailed = this.loadFailed
+        this._store = parsed
+        this.store = new ConfigProxy(this._store, this.defaults)
+        this.loadFailed = false
+        try {
+            await this.persistStore(this._store)
+            await this.load()
+            this.emitChange()
+        } catch (err) {
+            this._store = previousStore
+            this.store = previousProxy
+            this.loadFailed = previousLoadFailed
+            throw err
+        }
     }
 
     requestRestart (): void {
@@ -599,13 +631,31 @@ export class ConfigService {
     }
 
     private async init () {
-        await this.load()
+        try {
+            await this.load()
+        } catch (err) {
+            console.error('Failed to load config, falling back to defaults:', err)
+            this.loadFailed = true
+            this._store = { version: LATEST_VERSION }
+            this.store = new ConfigProxy(this._store, this.defaults)
+            this.vault.setStore(this.store.vault)
+            void this.platform.showMessageBox({
+                type: 'error',
+                message: this.translate.instant('Could not parse config file'),
+                detail: err instanceof Error ? err.message : String(err),
+                buttons: [this.translate.instant('OK')],
+            }).catch(() => undefined)
+        }
         this.ready.next(true)
         this.ready.complete()
 
         this.hostApp.configChangeBroadcast$.subscribe(async () => {
-            await this.load()
-            this.emitChange()
+            try {
+                await this.load()
+                this.emitChange()
+            } catch (err) {
+                console.error('Failed to reload config after broadcast:', err)
+            }
         })
     }
 
@@ -653,7 +703,7 @@ export class ConfigService {
                     })
                     if (cancelResult.response === 1) {
                         this.platform.quit()
-                        return {}
+                        return new Promise(() => undefined)
                     }
                     continue
                 }
@@ -667,9 +717,11 @@ export class ConfigService {
                         this.translate.instant('Quit'),
                     ],
                     defaultId: 0,
+                    cancelId: 2,
                 })
                 if (result.response === 2) {
                     this.platform.quit()
+                    return new Promise(() => undefined)
                 }
                 if (result.response === 1) {
                     result = await this.platform.showMessageBox({
@@ -685,15 +737,19 @@ export class ConfigService {
                     })
                     if (result.response === 1) {
                         this.platform.quit()
+                        return new Promise(() => undefined)
                     }
                     return {}
                 }
             }
         }
-        delete decryptedVault.config.vault
-        delete decryptedVault.config.encrypted
+        const decryptedConfig = decryptedVault.config && typeof decryptedVault.config === 'object'
+            ? { ...decryptedVault.config }
+            : {}
+        delete decryptedConfig.vault
+        delete decryptedConfig.encrypted
         return {
-            ...decryptedVault.config,
+            ...decryptedConfig,
             vault: store.vault,
             encrypted: store.encrypted,
         }
@@ -703,15 +759,11 @@ export class ConfigService {
         if (!store.encrypted) {
             return store
         }
-        const vault = await this.vault.load()
-        if (!vault) {
-            throw new Error('Vault not configured')
-        }
-        vault.config = { ...store }
-        delete vault.config.vault
-        delete vault.config.encrypted
+        const configCopy = { ...store }
+        delete configCopy.vault
+        delete configCopy.encrypted
         return {
-            vault: await this.vault.encrypt(vault),
+            vault: await this.vault.encryptWithConfig(configCopy),
             encrypted: true,
         }
     }

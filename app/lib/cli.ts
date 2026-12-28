@@ -67,7 +67,7 @@ export function createParserConfig (cwd: string): ParserConfig {
                 command: 'recent [index]',
                 description: 'open a tab with a recent profile',
                 options: {
-                    profileNumber: { type: 'number' },
+                    index: { type: 'number', alias: 'profileNumber' },
                 },
             },
             {
@@ -124,12 +124,16 @@ function createParserFromConfig (config: ParserConfig) {
         parser = parser.command(cmd.command, cmd.description, builder)
     })
     parser = applyOptionsToYargs(parser, config.options, 'option')
-    return parser.version(config.version).help('help')
+    return parser.version(config.version).help('help').exitProcess(false)
 }
 
 export function parseArgs (argv: string[], cwd: string): any {
-    const args = argv[0].includes('node') ? argv.slice(2) : argv.slice(1)
+    const args = process.defaultApp ? argv.slice(2) : argv.slice(1)
     const config = createParserConfig(cwd)
     const parser = createParserFromConfig(config)
-    return parser.parse(args)
+    try {
+        return parser.parse(args)
+    } catch {
+        return null
+    }
 }

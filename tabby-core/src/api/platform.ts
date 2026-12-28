@@ -99,15 +99,25 @@ export abstract class FileUpload extends FileTransfer {
     abstract read (): Promise<Uint8Array>
 
     async readAll (): Promise<Uint8Array> {
-        const result = new Uint8Array(this.getSize())
-        let pos = 0
-        while (true) {
-            const buf = await this.read()
-            if (!buf.length) {
-                break
+        const chunks: Uint8Array[] = []
+        let total = 0
+        try {
+            while (true) {
+                const buf = await this.read()
+                if (!buf.length) {
+                    break
+                }
+                chunks.push(buf)
+                total += buf.length
             }
-            result.set(buf, pos)
-            pos += buf.length
+        } finally {
+            this.close()
+        }
+        const result = new Uint8Array(total)
+        let pos = 0
+        for (const chunk of chunks) {
+            result.set(chunk, pos)
+            pos += chunk.length
         }
         return result
     }
@@ -172,25 +182,45 @@ export abstract class PlatformService {
             return Promise.resolve(result)
         }
 
+        const readAllEntries = (dirReader: any): Promise<any[]> => new Promise(resolve => {
+            const allEntries: any[] = []
+            const readBatch = () => {
+                dirReader.readEntries(
+                    (batch: any[]) => {
+                        if (!batch.length) {
+                            resolve(allEntries)
+                            return
+                        }
+                        allEntries.push(...batch)
+                        readBatch()
+                    },
+                    () => resolve(allEntries),
+                )
+            }
+            readBatch()
+        })
+
         const traverseFileTree = (item: any, root: DirectoryUpload = result): Promise<void> => {
             return new Promise((resolve) => {
                 if (item.isFile) {
-                    item.file((file: File) => {
-                        const transfer = new HTMLFileUpload(file)
-                        this.fileTransferStarted.next(transfer)
-                        root.pushChildren(transfer)
-                        resolve()
-                    })
+                    item.file(
+                        (file: File) => {
+                            const transfer = new HTMLFileUpload(file)
+                            this.fileTransferStarted.next(transfer)
+                            root.pushChildren(transfer)
+                            resolve()
+                        },
+                        () => resolve(),
+                    )
                 } else if (item.isDirectory) {
                     const dirReader = item.createReader()
                     const childrenFolder = new DirectoryUpload(item.name)
-                    dirReader.readEntries(async (entries: any[]) => {
+                    root.pushChildren(childrenFolder)
+                    void readAllEntries(dirReader).then(async entries => {
                         for (const entry of entries) {
                             await traverseFileTree(entry, childrenFolder)
                         }
-                        resolve()
-                    })
-                    root.pushChildren(childrenFolder)
+                    }).finally(() => resolve())
                 } else {
                     resolve()
                 }

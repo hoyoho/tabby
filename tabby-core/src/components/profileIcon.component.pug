@@ -4,6 +4,6 @@ i.icon(
     *ngIf='!isHTML'
 )
 .icon(
-    [fastHtmlBind]='icon',
-    *ngIf='isHTML && icon'
+    #svgHost,
+    [hidden]='!isHTML || !icon'
 )

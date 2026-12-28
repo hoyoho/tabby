@@ -21,8 +21,11 @@ export class TerminalCLIHandler extends CLIHandler {
         const op = event.argv._[0]
 
         if (op === 'paste') {
-            let text = event.argv.text!
-            if (event.argv.escape!) {
+            let text = event.argv.text
+            if (typeof text !== 'string' || !text) {
+                return true
+            }
+            if (event.argv.escape) {
                 text = shellQuote.quote([text])
             }
 
@@ -33,9 +36,9 @@ export class TerminalCLIHandler extends CLIHandler {
                     this.translate.instant('Paste'),
                     this.translate.instant('Cancel'),
                 ],
-                defaultId: 0,
+                defaultId: 1,
                 cancelId: 1,
-            })).response === 1) {
+            })).response !== 0) {
                 return true
             }
 

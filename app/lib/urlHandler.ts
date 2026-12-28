@@ -25,32 +25,61 @@ export function parseTabbyURL (url: string, cwd: string = process.cwd()): any {
         }
         const primaryCommand = Array.isArray(commandConfig.command) ? commandConfig.command[0] : commandConfig.command
         const actualCommand = primaryCommand.split(/\s+/)[0]
-        const argv: any = {
+        const argv: any = Object.assign(Object.create(null), {
             _: [actualCommand],
+            fromURL: true,
+        })
+        for (const [optKey, optConfig] of Object.entries(commandConfig.options ?? {})) {
+            if (optConfig.default !== undefined) {
+                argv[optKey] = optConfig.default
+            }
+        }
+        const aliasToKey = new Map<string, string>()
+        for (const [optKey, optConfig] of Object.entries(commandConfig.options ?? {})) {
+            if (optConfig.alias) {
+                aliasToKey.set(optConfig.alias, optKey)
+            }
         }
         for (const [key, value] of urlInstance.searchParams.entries()) {
-            let parsedValue: any = value
-            const optionConfig = commandConfig.options?.[key] ?? commandConfig.positionals?.[key]
-            if (optionConfig) {
-                switch (optionConfig.type) {
-                    case 'boolean':
-                        parsedValue = value === 'true' || value === ''
-                        break
-                    case 'number':
-                        parsedValue = parseInt(value, 10)
-                        break
-                    case 'array':
-                        parsedValue = parseShellCommand(value).filter(item => typeof item === 'string')
-                        break
-                    case 'string':
-                    default:
-                        parsedValue = value
-                        break
-                }
-            } else {
-                parsedValue = value
+            if (key === '_' || key === '__proto__' || key === 'constructor' || key === 'prototype') {
+                continue
             }
-            argv[key] = parsedValue
+            // Never allow external tabby:// URLs to silently request UAC elevation.
+            if (actualCommand === 'open' && key.toLowerCase() === 'admin') {
+                continue
+            }
+            const canonicalKey = aliasToKey.get(key) ?? key
+            const hasOption = !!commandConfig.options && Object.prototype.hasOwnProperty.call(commandConfig.options, canonicalKey)
+            const hasPositional = !!commandConfig.positionals && Object.prototype.hasOwnProperty.call(commandConfig.positionals, canonicalKey)
+            const optionConfig = hasOption
+                ? commandConfig.options![canonicalKey]
+                : hasPositional
+                    ? commandConfig.positionals![canonicalKey]
+                    : undefined
+            // Reject unknown query keys rather than injecting arbitrary properties into argv.
+            if (!optionConfig) {
+                continue
+            }
+            let parsedValue: any = value
+            switch (optionConfig.type) {
+                case 'boolean':
+                    parsedValue = value === 'true' || value === ''
+                    break
+                case 'number':
+                    parsedValue = parseInt(value, 10)
+                    break
+                case 'array':
+                    parsedValue = parseShellCommand(value).filter(item => typeof item === 'string')
+                    break
+                case 'string':
+                default:
+                    parsedValue = value
+                    break
+            }
+            argv[canonicalKey] = parsedValue
+            if (optionConfig.alias) {
+                argv[optionConfig.alias] = parsedValue
+            }
         }
 
         console.log(`URL Handler - Safely parsed [${url}] to:`, JSON.stringify(argv))

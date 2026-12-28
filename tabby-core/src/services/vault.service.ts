@@ -13,16 +13,18 @@ import { TranslateService } from '@ngx-translate/core'
 
 const PBKDF_ITERATIONS = 100000
 const PBKDF_DIGEST = 'sha512'
-const PBKDF_SALT_LENGTH = 64 / 8
-const CRYPT_ALG = 'aes-256-cbc'
+const PBKDF_SALT_LENGTH_V2 = 128 / 8
+const CRYPT_ALG_V1 = 'aes-256-cbc'
+const CRYPT_ALG_V2 = 'aes-256-gcm'
 const CRYPT_KEY_LENGTH = 256 / 8
-const CRYPT_IV_LENGTH = 128 / 8
+const CRYPT_IV_LENGTH_V2 = 96 / 8
 
 export interface StoredVault {
     version: number
     contents: string
     keySalt: string
     iv: string
+    authTag?: string
 }
 
 export interface VaultSecret {
@@ -67,25 +69,27 @@ function deriveVaultKey (passphrase: string, salt: Buffer): Promise<Buffer> {
     )
 }
 
-async function encryptVault (content: Vault, passphrase: string): Promise<StoredVault> {
-    const keySalt = await promisify(crypto.randomBytes)(PBKDF_SALT_LENGTH)
-    const iv = await promisify(crypto.randomBytes)(CRYPT_IV_LENGTH)
+export async function encryptVault (content: Vault, passphrase: string): Promise<StoredVault> {
+    const keySalt = await promisify(crypto.randomBytes)(PBKDF_SALT_LENGTH_V2)
+    const iv = await promisify(crypto.randomBytes)(CRYPT_IV_LENGTH_V2)
     const key = await deriveVaultKey(passphrase, keySalt)
 
     const plaintext = JSON.stringify(content)
-    const cipher = crypto.createCipheriv(CRYPT_ALG, key, iv)
+    const cipher = crypto.createCipheriv(CRYPT_ALG_V2, key, iv)
     const encrypted = Buffer.concat([cipher.update(plaintext, 'utf-8'), cipher.final()])
+    const authTag = cipher.getAuthTag()
 
     return {
-        version: 1,
+        version: 2,
         contents: encrypted.toString('base64'),
         keySalt: keySalt.toString('hex'),
         iv: iv.toString('hex'),
+        authTag: authTag.toString('hex'),
     }
 }
 
-async function decryptVault (vault: StoredVault, passphrase: string): Promise<Vault> {
-    if (vault.version !== 1) {
+export async function decryptVault (vault: StoredVault, passphrase: string): Promise<Vault> {
+    if (vault.version !== 1 && vault.version !== 2) {
         throw new Error(`Unsupported vault format version ${vault.version}`)
     }
     const keySalt = Buffer.from(vault.keySalt, 'hex')
@@ -93,7 +97,21 @@ async function decryptVault (vault: StoredVault, passphrase: string): Promise<Va
     const iv = Buffer.from(vault.iv, 'hex')
     const encrypted = Buffer.from(vault.contents, 'base64')
 
-    const decipher = crypto.createDecipheriv(CRYPT_ALG, key, iv)
+    if (vault.version === 2) {
+        if (!vault.authTag) {
+            throw new Error('Missing vault authentication tag')
+        }
+        const authTag = Buffer.from(vault.authTag, 'hex')
+        if (iv.length !== CRYPT_IV_LENGTH_V2 || authTag.length !== 16) {
+            throw new Error('Invalid vault v2 IV or authentication tag length')
+        }
+        const decipher = crypto.createDecipheriv(CRYPT_ALG_V2, key, iv, { authTagLength: 16 })
+        decipher.setAuthTag(authTag)
+        const plaintext = decipher.update(encrypted, undefined, 'utf-8') + decipher.final('utf-8')
+        return migrateVaultContent(JSON.parse(plaintext))
+    }
+
+    const decipher = crypto.createDecipheriv(CRYPT_ALG_V1, key, iv)
     const plaintext = decipher.update(encrypted, undefined, 'utf-8') + decipher.final('utf-8')
     return migrateVaultContent(JSON.parse(plaintext))
 }
@@ -102,6 +120,7 @@ export const VAULT_SECRET_TYPE_FILE = 'file'
 
 // Don't make it accessible through VaultService fields
 let _rememberedPassphrase: string|null = null
+let _rememberedPassphraseTimer: ReturnType<typeof setTimeout>|null = null
 
 @Injectable({ providedIn: 'root' })
 export class VaultService {
@@ -113,6 +132,13 @@ export class VaultService {
     store: StoredVault|null = null
     private ready = new AsyncSubject<boolean>()
     private contentChanged = new Subject<void>()
+    private writeQueue: Promise<void> = Promise.resolve()
+
+    private enqueueWrite<T> (fn: () => Promise<T>): Promise<T> {
+        const task = this.writeQueue.then(fn)
+        this.writeQueue = task.then(() => undefined, () => undefined)
+        return task
+    }
 
     /** @hidden */
     private constructor (
@@ -125,14 +151,17 @@ export class VaultService {
     }
 
     async setEnabled (enabled: boolean, passphrase?: string): Promise<void> {
-        if (enabled) {
-            if (!this.store) {
-                await this.save(migrateVaultContent({}), passphrase)
+        return this.enqueueWrite(async () => {
+            if (enabled) {
+                if (!this.store) {
+                    await this.saveInternal(migrateVaultContent({}), passphrase)
+                }
+            } else {
+                this.forgetPassphrase()
+                this.store = null
+                this.contentChanged.next()
             }
-        } else {
-            this.store = null
-            this.contentChanged.next()
-        }
+        })
     }
 
     isOpen (): boolean {
@@ -140,6 +169,10 @@ export class VaultService {
     }
 
     forgetPassphrase (): void {
+        if (_rememberedPassphraseTimer) {
+            clearTimeout(_rememberedPassphraseTimer)
+            _rememberedPassphraseTimer = null
+        }
         _rememberedPassphrase = null
     }
 
@@ -151,7 +184,8 @@ export class VaultService {
             return await wrapPromise(this.zone, decryptVault(storage, passphrase))
         } catch (e) {
             this.forgetPassphrase()
-            if (e.toString().includes('BAD_DECRYPT')) {
+            const msg = String(e)
+            if (msg.includes('BAD_DECRYPT') || msg.includes('unable to authenticate data')) {
                 this.notifications.error(this.translate.instant('Incorrect passphrase'))
             }
             throw e
@@ -176,6 +210,31 @@ export class VaultService {
     }
 
     async save (vault: Vault, passphrase?: string): Promise<void> {
+        return this.enqueueWrite(() => this.saveInternal(vault, passphrase))
+    }
+
+    /**
+     * Atomically updates `vault.config` and re-encrypts inside the same write
+     * queue used by addSecret/updateSecret/removeSecret so concurrent secret
+     * writes and config saves never overwrite each other.
+     */
+    async encryptWithConfig (config: any): Promise<StoredVault> {
+        return this.enqueueWrite(async () => {
+            const vault = await this.load()
+            if (!vault) {
+                throw new Error('Vault not configured')
+            }
+            vault.config = config
+            const encrypted = await this.encrypt(vault)
+            if (!encrypted) {
+                throw new Error('Failed to encrypt vault')
+            }
+            this.store = encrypted
+            return encrypted
+        })
+    }
+
+    private async saveInternal (vault: Vault, passphrase?: string): Promise<void> {
         await this.ready$.toPromise()
         this.store = await this.encrypt(vault, passphrase)
         this.contentChanged.next()
@@ -189,7 +248,11 @@ export class VaultService {
                 throw new Error('Vault unlock cancelled')
             }
             const { passphrase, rememberFor } = result
-            setTimeout(() => {
+            if (_rememberedPassphraseTimer) {
+                clearTimeout(_rememberedPassphraseTimer)
+            }
+            _rememberedPassphraseTimer = setTimeout(() => {
+                _rememberedPassphraseTimer = null
                 _rememberedPassphrase = null
                 // avoid multiple consequent prompts
             }, Math.max(1000, rememberFor * 60000))
@@ -206,51 +269,70 @@ export class VaultService {
             return null
         }
         let vaultSecret = vault.secrets.find(s => s.type === type && this.keyMatches(key, s))
-        if (!vaultSecret) {
+        if (!vaultSecret && 'host' in key && (key as any).host !== '') {
             // search for secret without host in vault (like a default user/password used in multiple servers)
-            key['host'] = ''
-            vaultSecret = vault.secrets.find(s => s.type === type && this.keyMatches(key, s))
+            const hostlessKey = { ...key, host: '' }
+            vaultSecret = vault.secrets.find(s => s.type === type && this.keyMatches(hostlessKey, s))
         }
         return vaultSecret ?? null
     }
 
     async addSecret (secret: VaultSecret): Promise<void> {
-        await this.ready$.toPromise()
-        const vault = await this.load()
-        if (!vault) {
-            return
-        }
-        vault.secrets = vault.secrets.filter(s => s.type !== secret.type || !this.keyMatches(secret.key, s))
-        vault.secrets.push(secret)
-        await this.save(vault)
+        return this.enqueueWrite(async () => {
+            await this.ready$.toPromise()
+            const vault = await this.load()
+            if (!vault) {
+                return
+            }
+            vault.secrets = vault.secrets.filter(s => s.type !== secret.type || !this.keyMatches(secret.key, s))
+            vault.secrets.push(secret)
+            await this.saveInternal(vault)
+        })
     }
 
     async updateSecret (secret: VaultSecret, update: VaultSecret): Promise<void> {
-        await this.ready$.toPromise()
-        const vault = await this.load()
-        if (!vault) {
-            return
-        }
-        const target = vault.secrets.find(s => s.type === secret.type && this.keyMatches(secret.key, s))
-        if (!target) {
-            return
-        }
-        Object.assign(target, update)
-        await this.save(vault)
+        return this.enqueueWrite(async () => {
+            await this.ready$.toPromise()
+            const vault = await this.load()
+            if (!vault) {
+                return
+            }
+            const target = vault.secrets.find(s => s.type === secret.type && this.keyMatches(secret.key, s))
+            if (!target) {
+                return
+            }
+            Object.assign(target, update)
+            await this.saveInternal(vault)
+        })
     }
 
     async removeSecret (type: string, key: VaultSecretKey): Promise<void> {
-        await this.ready$.toPromise()
-        const vault = await this.load()
-        if (!vault) {
-            return
-        }
-        vault.secrets = vault.secrets.filter(s => s.type !== type || !this.keyMatches(key, s))
-        await this.save(vault)
+        return this.enqueueWrite(async () => {
+            await this.ready$.toPromise()
+            const vault = await this.load()
+            if (!vault) {
+                return
+            }
+            vault.secrets = vault.secrets.filter(s => s.type !== type || !this.keyMatches(key, s))
+            await this.saveInternal(vault)
+        })
     }
 
     private keyMatches (key: VaultSecretKey, secret: VaultSecret): boolean {
-        return Object.keys(key).every(k => secret.key[k] === key[k])
+        // `description` is an optional UI display label stored alongside
+        // identifying keys (e.g. VaultFileSecret `{ id, description }` queried
+        // via `{ id }`); compare the identifying keys strictly while rejecting
+        // empty keys that would otherwise wildcard-match every entry.
+        const identifyingKeys = (obj: VaultSecretKey): string[] => {
+            const keys = Object.keys(obj)
+            const nonDisplay = keys.filter(k => k !== 'description')
+            return nonDisplay.length ? nonDisplay : keys
+        }
+        const keyNames = identifyingKeys(key)
+        const secretKeyNames = identifyingKeys(secret.key)
+        return keyNames.length > 0
+            && keyNames.length === secretKeyNames.length
+            && keyNames.every(k => secret.key[k] === key[k])
     }
 
     setStore (store: StoredVault): void {
@@ -290,11 +372,12 @@ export class VaultFileProvider extends FileProvider {
         }
         const files = vault.secrets.filter(x => x.type === VAULT_SECRET_TYPE_FILE) as VaultFileSecret[]
         if (files.length) {
-            const result = await this.selector.show<VaultFileSecret|null>('Select file', [
+            const ADD_NEW = Symbol('add-new-file')
+            const result = await this.selector.show<VaultFileSecret|typeof ADD_NEW>('Select file', [
                 {
                     name: 'Add a new file',
                     icon: 'fas fa-plus',
-                    result: null,
+                    result: ADD_NEW,
                 },
                 ...files.map(f => ({
                     name: f.key.description,
@@ -302,7 +385,10 @@ export class VaultFileProvider extends FileProvider {
                     result: f,
                 })),
             ]).catch(() => null)
-            if (result) {
+            if (!result) {
+                throw new Error('Cancelled')
+            }
+            if (result !== ADD_NEW) {
                 return `${this.prefix}${result.key.id}`
             }
         }

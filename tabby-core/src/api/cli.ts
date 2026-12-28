@@ -14,6 +14,8 @@ export interface CLIEvent {
         debug?: boolean,
         hidden?: boolean,
         profileNumber?: number,
+        index?: number,
+        fromURL?: boolean,
     }
     cwd: string
     secondInstance: boolean

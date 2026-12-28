@@ -22,11 +22,11 @@ try {
 /**
  * Resolve `relativePath` against `basePath` and ensure the result stays inside `basePath`.
  */
-export function resolveInsideBase (basePath: string, relativePath: string): string {
+export function resolveInsideBase (basePath: string, relativePath: string, allowBase = false): string {
     const base = path.resolve(basePath)
     const target = path.resolve(base, relativePath)
     const rel = path.relative(base, target)
-    if (rel !== '' && (rel === '..' || rel.startsWith('..' + path.sep) || path.isAbsolute(rel))) {
+    if (!allowBase && rel === '' || rel === '..' || rel.startsWith('..' + path.sep) || path.isAbsolute(rel)) {
         throw new Error(`Refusing access outside the target directory: ${relativePath}`)
     }
     return target
@@ -56,17 +56,42 @@ export class ElectronPlatformService extends PlatformService {
         })
     }
 
-    async getAllFiles (dir: string, root: DirectoryUpload): Promise<DirectoryUpload> {
-        const items = await fs.readdir(dir, { withFileTypes: true })
-        for (const item of items) {
-            if (item.isDirectory()) {
-                root.pushChildren(await this.getAllFiles(path.join(dir, item.name), new DirectoryUpload(item.name)))
-            } else {
-                const file = new ElectronFileUpload(path.join(dir, item.name), this.electron)
-                root.pushChildren(file)
-                await wrapPromise(this.zone, file.open())
-                this.fileTransferStarted.next(file)
+    async getAllFiles (dir: string, root: DirectoryUpload, visited = new Set<string>()): Promise<DirectoryUpload> {
+        let canonicalDir = path.resolve(dir)
+        try {
+            canonicalDir = await fs.realpath(dir)
+        } catch { /* fall back to resolved path */ }
+        if (visited.has(canonicalDir)) {
+            return root
+        }
+        visited.add(canonicalDir)
+        try {
+            const items = await fs.readdir(dir, { withFileTypes: true })
+            for (const item of items) {
+                const fullPath = path.join(dir, item.name)
+                let isDir = item.isDirectory()
+                let isFile = item.isFile()
+                if (item.isSymbolicLink()) {
+                    try {
+                        const stat = await fs.stat(fullPath)
+                        isDir = stat.isDirectory()
+                        isFile = stat.isFile()
+                    } catch {
+                        // Skip broken or unreadable symlinks instead of failing the upload.
+                        continue
+                    }
+                }
+                if (isDir) {
+                    root.pushChildren(await this.getAllFiles(fullPath, new DirectoryUpload(item.name), visited))
+                } else if (isFile) {
+                    const file = new ElectronFileUpload(fullPath, this.electron)
+                    root.pushChildren(file)
+                    await wrapPromise(this.zone, file.open())
+                    this.fileTransferStarted.next(file)
+                }
             }
+        } finally {
+            visited.delete(canonicalDir)
         }
         return root
     }
@@ -97,9 +122,11 @@ export class ElectronPlatformService extends PlatformService {
         }
         const key = wnr.getRegistryKey(wnr.HK.CR, 'WinSCP.Url\\DefaultIcon')
         if (key?.['']) {
-            let detectedPath = key[''].value?.split(',')[0]
-            detectedPath = detectedPath?.substring(1, detectedPath.length - 1)
-            return detectedPath
+            let detectedPath = key[''].value?.split(',')[0]?.trim()
+            if (detectedPath) {
+                detectedPath = detectedPath.replace(/^"|"$/g, '')
+            }
+            return detectedPath || null
         }
         return null
     }
@@ -146,10 +173,13 @@ export class ElectronPlatformService extends PlatformService {
 
     async openExternal (url: string): Promise<void> {
         const scheme = this.getExternalScheme(url)
-        if (scheme && this.safeExternalSchemes.has(scheme)) {
+        if (!scheme) {
+            return
+        }
+        if (this.safeExternalSchemes.has(scheme)) {
             await this.electron.shell.openExternal(url)
         } else {
-            await this.confirmAndOpenExternal(url)
+            await this.confirmAndOpenExternal(url, scheme)
         }
     }
 
@@ -162,8 +192,7 @@ export class ElectronPlatformService extends PlatformService {
         }
     }
 
-    private async confirmAndOpenExternal (url: string): Promise<void> {
-        const scheme = this.getExternalScheme(url)
+    private async confirmAndOpenExternal (url: string, scheme: string): Promise<void> {
         const result = await this.electron.dialog.showMessageBox(
             {
                 type: 'warning',
@@ -173,7 +202,7 @@ export class ElectronPlatformService extends PlatformService {
                     this.translate.instant('Open'),
                     this.translate.instant('Cancel'),
                 ],
-                defaultId: 0,
+                defaultId: 1,
                 cancelId: 1,
             },
         )
@@ -206,9 +235,11 @@ export class ElectronPlatformService extends PlatformService {
             const stdout = (await execFile('fc-list', [':spacing=mono']))[0]
             const fonts = stdout.toString()
                 .split('\n')
-                .filter(x => !!x)
-                .map(x => x.split(':')[1].trim())
-                .map(x => x.split(',')[0].trim())
+                .map(x => {
+                    const parts = x.split(':')
+                    return parts.length > 1 ? parts[1].split(',')[0].trim() : ''
+                })
+                .filter(Boolean)
             fonts.sort()
             return fonts
         }
@@ -269,7 +300,7 @@ export class ElectronPlatformService extends PlatformService {
     }
 
     async startUploadDirectory (paths?: string[]): Promise<DirectoryUpload> {
-        const properties: any[] = ['openFile', 'treatPackageAsDirectory', 'openDirectory']
+        const properties: any[] = ['treatPackageAsDirectory', 'openDirectory']
 
         if (!paths) {
             const result = await this.electron.dialog.showOpenDialog(
@@ -284,6 +315,9 @@ export class ElectronPlatformService extends PlatformService {
             paths = result.filePaths
         }
 
+        if (!paths.length) {
+            return new DirectoryUpload()
+        }
         const root = new DirectoryUpload()
         root.pushChildren(await this.getAllFiles(paths[0].split(path.sep).join(path.posix.sep), new DirectoryUpload(path.basename(paths[0]))))
         return root
@@ -377,24 +411,24 @@ export class ElectronPlatformService extends PlatformService {
 }
 
 class ElectronFileUpload extends FileUpload {
-    private size: number
-    private mode: number
-    private file: fs.FileHandle
-    private buffer: Uint8Array
-    private powerSaveBlocker = 0
+    private size = 0
+    private mode = 0
+    private file: fs.FileHandle|null = null
+    private buffer: Uint8Array|null = null
+    private powerSaveBlocker: number|null = null
+    private closed = false
 
     constructor (private filePath: string, private electron: ElectronService) {
         super()
-        this.buffer = new Uint8Array(256 * 1024)
-        this.powerSaveBlocker = electron.powerSaveBlocker.start('prevent-app-suspension')
     }
 
     async open (): Promise<void> {
+        // Only stat up front; open the FD lazily on first read() so uploading
+        // large directory trees never exhausts file descriptors or heap memory.
         const stat = await fs.stat(this.filePath)
         this.size = stat.size
         this.mode = stat.mode
         this.setTotalSize(this.size)
-        this.file = await fs.open(this.filePath, 'r')
     }
 
     getName (): string {
@@ -410,37 +444,67 @@ class ElectronFileUpload extends FileUpload {
     }
 
     async read (): Promise<Uint8Array> {
-        const result = await this.file.read(this.buffer, 0, this.buffer.length, null)
+        if (this.closed) {
+            return new Uint8Array(0)
+        }
+        if (!this.file) {
+            const handle = await fs.open(this.filePath, 'r')
+            // eslint-disable-next-line @typescript-eslint/no-unnecessary-condition
+            if (this.closed) {
+                void handle.close().catch(() => undefined)
+                return new Uint8Array(0)
+            }
+            this.file = handle
+            this.buffer = new Uint8Array(256 * 1024)
+            this.powerSaveBlocker = this.electron.powerSaveBlocker.start('prevent-app-suspension')
+        }
+        const handle = this.file
+        const buffer = this.buffer!
+        const result = await handle.read(buffer, 0, buffer.length, null)
         this.increaseProgress(result.bytesRead)
         if (this.getCompletedBytes() >= this.getSize()) {
             this.setCompleted(true)
         }
-        return this.buffer.slice(0, result.bytesRead)
+        return buffer.slice(0, result.bytesRead)
     }
 
     close (): void {
-        this.electron.powerSaveBlocker.stop(this.powerSaveBlocker)
-        this.file.close()
+        this.closed = true
+        if (this.powerSaveBlocker !== null) {
+            this.electron.powerSaveBlocker.stop(this.powerSaveBlocker)
+            this.powerSaveBlocker = null
+        }
+        if (this.file) {
+            const handle = this.file
+            this.file = null
+            void handle.close().catch(() => undefined)
+        }
+        this.buffer = null
     }
 }
 
 class ElectronFileDownload extends FileDownload {
-    private file: fs.FileHandle
-    private powerSaveBlocker = 0
+    private file: fs.FileHandle|null = null
+    private powerSaveBlocker: number|null = null
 
     constructor (
         private filePath: string,
         private mode: number,
         private size: number,
         private electron: ElectronService,
+        private onProgress?: (bytes: number) => void,
     ) {
         super()
-        this.powerSaveBlocker = electron.powerSaveBlocker.start('prevent-app-suspension')
         this.setTotalSize(size)
     }
 
     async open (): Promise<void> {
-        this.file = await fs.open(this.filePath, 'w', this.mode)
+        // Strip execute/special bits and ensure owner read/write so remote
+        // SFTP metadata cannot drop executable or read-only files locally.
+        const baseMode = this.mode || 0o644
+        const safeMode = baseMode & 0o644 | 0o600
+        this.file = await fs.open(this.filePath, 'w', safeMode)
+        this.powerSaveBlocker = this.electron.powerSaveBlocker.start('prevent-app-suspension')
     }
 
     getName (): string {
@@ -452,10 +516,14 @@ class ElectronFileDownload extends FileDownload {
     }
 
     async write (buffer: Uint8Array): Promise<void> {
+        if (!this.file) {
+            throw new Error('Download file handle is not open')
+        }
         let pos = 0
         while (pos < buffer.length) {
             const result = await this.file.write(buffer, pos, buffer.length - pos, null)
             this.increaseProgress(result.bytesWritten)
+            this.onProgress?.(result.bytesWritten)
             pos += result.bytesWritten
         }
         if (this.getCompletedBytes() >= this.getSize()) {
@@ -464,13 +532,21 @@ class ElectronFileDownload extends FileDownload {
     }
 
     close (): void {
-        this.electron.powerSaveBlocker.stop(this.powerSaveBlocker)
-        this.file.close()
+        if (this.powerSaveBlocker !== null) {
+            this.electron.powerSaveBlocker.stop(this.powerSaveBlocker)
+            this.powerSaveBlocker = null
+        }
+        if (this.file) {
+            const handle = this.file
+            this.file = null
+            void handle.close().catch(() => undefined)
+        }
     }
 }
 
 class ElectronDirectoryDownload extends DirectoryDownload {
-    private powerSaveBlocker = 0
+    private powerSaveBlocker: number|null = null
+    private activeFiles = new Set<ElectronFileDownload>()
 
     constructor (
         private basePath: string,
@@ -480,12 +556,12 @@ class ElectronDirectoryDownload extends DirectoryDownload {
         private zone: NgZone,
     ) {
         super()
-        this.powerSaveBlocker = electron.powerSaveBlocker.start('prevent-app-suspension')
         this.setTotalSize(estimatedSize)
     }
 
     async open (): Promise<void> {
         await fs.mkdir(this.basePath, { recursive: true })
+        this.powerSaveBlocker = this.electron.powerSaveBlocker.start('prevent-app-suspension')
     }
 
     getName (): string {
@@ -497,7 +573,7 @@ class ElectronDirectoryDownload extends DirectoryDownload {
     }
 
     async createDirectory (relativePath: string): Promise<void> {
-        const fullPath = resolveInsideBase(this.basePath, relativePath)
+        const fullPath = resolveInsideBase(this.basePath, relativePath, true)
         await fs.mkdir(fullPath, { recursive: true })
     }
 
@@ -505,12 +581,35 @@ class ElectronDirectoryDownload extends DirectoryDownload {
         const fullPath = resolveInsideBase(this.basePath, relativePath)
         await fs.mkdir(path.dirname(fullPath), { recursive: true })
 
-        const fileDownload = new ElectronFileDownload(fullPath, mode, size, this.electron)
+        const fileDownload = new ElectronFileDownload(fullPath, mode, size, this.electron, bytes => {
+            this.increaseProgress(bytes)
+        })
         await wrapPromise(this.zone, fileDownload.open())
+        if (this.isCancelled()) {
+            fileDownload.cancel()
+            throw new Error('Download cancelled')
+        }
+        this.activeFiles.add(fileDownload)
+        const originalClose = fileDownload.close.bind(fileDownload)
+        fileDownload.close = () => {
+            this.activeFiles.delete(fileDownload)
+            originalClose()
+        }
         return fileDownload
     }
 
+    override cancel (): void {
+        super.cancel()
+        for (const child of [...this.activeFiles]) {
+            child.cancel()
+        }
+        this.activeFiles.clear()
+    }
+
     close (): void {
-        this.electron.powerSaveBlocker.stop(this.powerSaveBlocker)
+        if (this.powerSaveBlocker !== null) {
+            this.electron.powerSaveBlocker.stop(this.powerSaveBlocker)
+            this.powerSaveBlocker = null
+        }
     }
 }
