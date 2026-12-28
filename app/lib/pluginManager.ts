@@ -11,45 +11,94 @@ const NPM_PLUGINS_DIR = 'node_modules'
 const LOCAL_PLUGINS_DIR = 'local'
 
 const PLUGIN_PACKAGE_PREFIXES = ['tabby-', 'terminus-']
+const SAFE_PLUGIN_NAME_RE = /^(?:@[a-z0-9._-]+\/)?[a-z0-9._-]+$/i
+const SAFE_VERSION_RE = /^[0-9a-zA-Z._+^~>=<*-]+$/
+
+function assertValidPluginName (name: string): void {
+    if (typeof name !== 'string' || !SAFE_PLUGIN_NAME_RE.test(name) || name.includes('..')) {
+        throw new Error(`Invalid plugin package name: ${String(name)}`)
+    }
+    const baseName = name.includes('/') ? name.split('/')[1] : name
+    if (!PLUGIN_PACKAGE_PREFIXES.some(prefix => baseName.startsWith(prefix))) {
+        throw new Error(`Unsupported plugin package prefix: ${name}`)
+    }
+}
+
+function assertValidVersion (version: string): void {
+    if (typeof version !== 'string' || !SAFE_VERSION_RE.test(version)) {
+        throw new Error(`Invalid plugin version: ${String(version)}`)
+    }
+}
 
 // Arborist is npm's own install engine, used in-process so we don't have to bundle the 18 MB npm CLI
 // and run it via ELECTRON_RUN_AS_NODE. reify() resolves and installs the full dependency tree.
 export class PluginManager {
+    private opQueue: Promise<void> = Promise.resolve()
+
+    private enqueue (fn: () => Promise<void>): Promise<void> {
+        const task = this.opQueue.then(fn)
+        this.opQueue = task.catch(() => undefined)
+        return task
+    }
+
     async install (targetPath: string, name: string, version: string): Promise<void> {
-        this.adoptLocalPlugins(targetPath)
-        const arborist = await this.arborist(targetPath)
-        await arborist.reify({ add: [`${name}@${version}`] })
+        assertValidPluginName(name)
+        assertValidVersion(version)
+        return this.enqueue(async () => {
+            this.adoptLocalPlugins(targetPath)
+            const arborist = await this.arborist(targetPath)
+            await arborist.reify({ add: [`${name}@${version}`] })
+        })
     }
 
     async uninstall (targetPath: string, name: string): Promise<void> {
+        assertValidPluginName(name)
         // A local plugin is a copy of ours, not an npm package: the directory is
         // the whole install, so removing it is the entire job.
-        const localPath = path.join(targetPath, LOCAL_PLUGINS_DIR, name)
-        if (fs.existsSync(localPath)) {
-            fs.rmSync(localPath, { recursive: true, force: true })
+        const localRoot = path.resolve(targetPath, LOCAL_PLUGINS_DIR)
+        const localPath = path.resolve(localRoot, name)
+        const relLocal = path.relative(localRoot, localPath)
+        if (!relLocal || relLocal.startsWith('..') || path.isAbsolute(relLocal)) {
+            throw new Error(`Invalid plugin path: ${name}`)
         }
-
-        if (!this.declaredDependencies(targetPath).has(name)) {
-            return
+        const npmRoot = path.resolve(targetPath, NPM_PLUGINS_DIR)
+        const npmPath = path.resolve(npmRoot, name)
+        const relNpm = path.relative(npmRoot, npmPath)
+        if (!relNpm || relNpm.startsWith('..') || path.isAbsolute(relNpm)) {
+            throw new Error(`Invalid plugin path: ${name}`)
         }
+        return this.enqueue(async () => {
+            // Adopt any legacy local plugin still sitting under node_modules
+            // before checking localPath / declaredDependencies so it can be removed.
+            this.adoptLocalPlugins(targetPath)
 
-        this.adoptLocalPlugins(targetPath)
+            if (fs.existsSync(localPath)) {
+                fs.rmSync(localPath, { recursive: true, force: true })
+            }
 
-        // npm-managed plugins are uninstalled through npm, so that the entry in
-        // package.json and package-lock.json goes away along with the files.
-        // Deleting just the directory would leave the plugin declared, and the
-        // next install would see a missing dependency and install it right back.
-        const arborist = await this.arborist(targetPath)
-        await arborist.reify({ rm: [name] })
+            if (this.declaredDependencies(targetPath).has(name) || this.lockfilePackages(targetPath).has(name)) {
+                // npm-managed plugins are uninstalled through npm, so that the entry in
+                // package.json and package-lock.json goes away along with the files.
+                const arborist = await this.arborist(targetPath)
+                await arborist.reify({ rm: [name] })
+            }
+
+            // If an undeclared duplicate copy remained under node_modules (e.g.
+            // when both local/ and node_modules/ existed), remove it cleanly.
+            if (fs.existsSync(npmPath)) {
+                fs.rmSync(npmPath, { recursive: true, force: true })
+            }
+        })
     }
 
     /** npm, set up for the plugin tree — used for every operation that has to stay in sync with package.json. */
     private async arborist (targetPath: string): Promise<Arborist> {
         return new Arborist({
             path: targetPath,
-            save: false,
+            save: true,
             audit: false,
             fund: false,
+            ignoreScripts: true,
             ...await getArboristNetworkOptions(loadConfig()),
         })
     }
@@ -71,9 +120,26 @@ export class PluginManager {
         }
 
         const declared = this.declaredDependencies(targetPath)
+        const npmManaged = this.lockfilePackages(targetPath)
+        const candidates: string[] = []
+        for (const entry of fs.readdirSync(nodeModules)) {
+            if (entry.startsWith('@')) {
+                const scopeDir = path.join(nodeModules, entry)
+                try {
+                    if (fs.statSync(scopeDir).isDirectory()) {
+                        for (const sub of fs.readdirSync(scopeDir)) {
+                            candidates.push(`${entry}/${sub}`)
+                        }
+                    }
+                } catch { /* ignore broken symlinks */ }
+            } else {
+                candidates.push(entry)
+            }
+        }
 
-        for (const name of fs.readdirSync(nodeModules)) {
-            if (declared.has(name) || !PLUGIN_PACKAGE_PREFIXES.some(p => name.startsWith(p))) {
+        for (const name of candidates) {
+            const baseName = name.includes('/') ? name.split('/')[1] : name
+            if (declared.has(name) || npmManaged.has(name) || !PLUGIN_PACKAGE_PREFIXES.some(p => baseName.startsWith(p))) {
                 continue
             }
 
@@ -104,8 +170,40 @@ export class PluginManager {
         if (!fs.existsSync(packageJsonPath)) {
             return new Set()
         }
-        const pkg = JSON.parse(fs.readFileSync(packageJsonPath, 'utf8'))
-        return new Set(Object.keys({ ...pkg.dependencies, ...pkg.optionalDependencies }))
+        try {
+            const pkg = JSON.parse(fs.readFileSync(packageJsonPath, 'utf8'))
+            return new Set(Object.keys({ ...pkg?.dependencies, ...pkg?.optionalDependencies }))
+        } catch {
+            return new Set()
+        }
+    }
+
+    /** Top-level packages recorded in package-lock.json (including transitive npm dependencies). */
+    private lockfilePackages (targetPath: string): Set<string> {
+        const lockPath = path.join(targetPath, 'package-lock.json')
+        const names = new Set<string>()
+        if (!fs.existsSync(lockPath)) {
+            return names
+        }
+        try {
+            const lock = JSON.parse(fs.readFileSync(lockPath, 'utf8'))
+            if (lock?.packages && typeof lock.packages === 'object') {
+                for (const key of Object.keys(lock.packages)) {
+                    if (key.startsWith('node_modules/')) {
+                        const pkgName = key.slice('node_modules/'.length)
+                        if (!pkgName.includes('/node_modules/')) {
+                            names.add(pkgName)
+                        }
+                    }
+                }
+            }
+            if (lock?.dependencies && typeof lock.dependencies === 'object') {
+                for (const dep of Object.keys(lock.dependencies)) {
+                    names.add(dep)
+                }
+            }
+        } catch { /* ignore malformed lockfiles */ }
+        return names
     }
 }
 

@@ -49,30 +49,31 @@ export class PluginManagerService {
         return of(this.installedPlugins.filter(x=>x.name.includes(query)))
     }
 
-    _listAvailableInternal (namePrefix: string, keyword: string, query?: string): Observable<PluginInfo[]> {
+    _listAvailableInternal (namePrefix: string, keyword: string, query = ''): Observable<PluginInfo[]> {
+        const searchText = encodeURIComponent(query ? `keywords:${keyword} ${query}` : `keywords:${keyword}`)
         return from(
-            fetch(`https://registry.npmjs.com/-/v1/search?text=keywords%3A${keyword}%20${query}&size=250`).then(r => {
+            fetch(`https://registry.npmjs.com/-/v1/search?text=${searchText}&size=250`).then(r => {
                 if (!r.ok) {
                     throw new Error(`plugin registry returned ${r.status} ${r.statusText}`)
                 }
                 return r.json()
             }),
         ).pipe(
-            map(response => response.objects
-                .filter(item => !item.keywords?.includes('tabby-dummy-transition-plugin'))
+            map(response => (Array.isArray(response?.objects) ? response.objects : [])
+                .filter(item => item?.package?.name && !item.package.keywords?.includes('tabby-dummy-transition-plugin'))
                 .map(item => ({
                     name: item.package.name.substring(namePrefix.length),
                     packageName: item.package.name,
                     description: item.package.description,
                     version: item.package.version,
-                    homepage: item.package.links.homepage,
+                    homepage: item.package.links?.homepage,
                     author: item.package.maintainers?.[0]?.username,
-                    isOfficial: item.package.publisher.username === OFFICIAL_NPM_ACCOUNT,
+                    isOfficial: item.package.publisher?.username === OFFICIAL_NPM_ACCOUNT,
                     searchScore: item.searchScore,
                 })),
             ),
             map(plugins => plugins.filter(x => x.packageName.startsWith(namePrefix))),
-            map(plugins => plugins.filter(x => !PLUGIN_BLACKLIST.includes(x.packageName))),
+            map(plugins => plugins.filter(x => !PLUGIN_BLACKLIST.includes(x.packageName) && !!semverValid(x.version))),
             map(plugins => {
                 const mapping: Record<string, PluginInfo[]> = {}
                 for (const p of plugins) {
@@ -98,7 +99,7 @@ export class PluginManagerService {
     }
 
     async installPlugin (plugin: PluginInfo): Promise<void> {
-        if (!/^(tabby|terminus)-[a-zA-Z0-9._-]+$/.test(plugin.packageName) || PLUGIN_BLACKLIST.includes(plugin.packageName)) {
+        if (!/^(?:@[a-z0-9._-]+\/)?(?:tabby|terminus)-[a-z0-9._-]+$/.test(plugin.packageName) || plugin.packageName.includes('..') || PLUGIN_BLACKLIST.includes(plugin.packageName)) {
             throw new Error(`Refusing to install disallowed package: ${plugin.packageName}`)
         }
         if (!semverValid(plugin.version)) {
@@ -145,28 +146,57 @@ export class PluginManagerService {
             throw new Error(`"${pkg.name ?? pluginDir}" is not a Tabby plugin: missing the "tabby-plugin" keyword in package.json`)
         }
 
-        const prefix = (pkg.name as string).startsWith('tabby-') ? 'tabby-' : (pkg.name as string).startsWith('terminus-') ? 'terminus-' : null
-        if (!prefix) {
-            throw new Error(`Plugin package name must start with "tabby-" (got "${pkg.name}")`)
+        const pkgName = typeof pkg.name === 'string' ? pkg.name : ''
+        if (!/^(?:@[a-z0-9._-]+\/)?(?:tabby|terminus)-[a-z0-9._-]+$/.test(pkgName) || pkgName.includes('..')) {
+            throw new Error(`Invalid plugin package name: "${pkgName}"`)
         }
+        if (PLUGIN_BLACKLIST.includes(pkgName)) {
+            throw new Error(`Refusing to install blacklisted plugin: "${pkgName}"`)
+        }
+        const baseName = pkgName.includes('/') ? pkgName.split('/')[1] : pkgName
+        const prefix = baseName.startsWith('tabby-') ? 'tabby-' : 'terminus-'
 
-        const targetPath = path.join(this.userPluginsPath, 'local', pkg.name)
+        const localRoot = path.resolve(this.userPluginsPath, 'local')
+        const targetPath = path.resolve(localRoot, pkgName)
+        const relTarget = path.relative(localRoot, targetPath)
+        if (!relTarget || relTarget.startsWith('..') || path.isAbsolute(relTarget)) {
+            throw new Error(`Invalid plugin install path for "${pkgName}"`)
+        }
         if (fs.existsSync(targetPath)) {
-            throw new Error(`Plugin "${pkg.name}" is already installed at ${targetPath}`)
+            throw new Error(`Plugin "${pkgName}" is already installed at ${targetPath}`)
         }
 
         fs.mkdirSync(path.dirname(targetPath), { recursive: true })
-        fs.cpSync(pluginDir, targetPath, {
-            recursive: true,
-            filter: (src) => {
-                const segments = src.split(path.sep)
-                return !segments.some(s => s === 'node_modules' || s === '.git')
-            },
-        })
+        try {
+            fs.cpSync(pluginDir, targetPath, {
+                recursive: true,
+                filter: (src) => {
+                    const rel = path.relative(pluginDir, src)
+                    if (!rel) {
+                        return true
+                    }
+                    const segments = rel.split(path.sep)
+                    if (segments.some(s => s === 'node_modules' || s === '.git')) {
+                        return false
+                    }
+                    // Refuse copying symlinks that could escape the plugin directory.
+                    try {
+                        return !fs.lstatSync(src).isSymbolicLink()
+                    } catch {
+                        return false
+                    }
+                },
+            })
+        } catch (err) {
+            try {
+                fs.rmSync(targetPath, { recursive: true, force: true })
+            } catch { /* ignore cleanup errors */ }
+            throw err
+        }
 
         const plugin: PluginInfo = {
-            name: pkg.name.substring(prefix.length),
-            packageName: pkg.name,
+            name: baseName.substring(prefix.length),
+            packageName: pkgName,
             isBuiltin: false,
             isLegacy: prefix === 'terminus-',
             version: pkg.version,

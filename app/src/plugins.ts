@@ -18,7 +18,7 @@ function normalizePath (p: string): string {
 
 let builtinPluginsPath = ''
 
-const cachedBuiltinModules = {
+const cachedBuiltinModules: Record<string, any> = Object.assign(Object.create(null), {
     '@angular/animations': require('@angular/animations'),
     '@angular/cdk/drag-drop': require('@angular/cdk/drag-drop'),
     '@angular/cdk/clipboard': require('@angular/cdk/clipboard'),
@@ -37,7 +37,7 @@ const cachedBuiltinModules = {
     'rxjs/operators': require('rxjs/operators'),
     'zone.js/dist/zone.js': require('zone.js'),
     'zone.js': require('zone.js'),
-}
+})
 
 const manifest = require('../../plugins.json') as { builtin: string[] }
 const builtinModules = [
@@ -86,7 +86,9 @@ export function initModuleLookup (userPluginsPath: string, appPath: string): voi
         process.env.TABBY_PLUGINS.split(path.delimiter).map(x => paths.push(normalizePath(x)))
     }
 
-    process.env.NODE_PATH += path.delimiter + paths.join(path.delimiter)
+    // Place Tabby's own module roots ahead of external NODE_PATH so built-in
+    // plugins cannot be shadowed by arbitrary packages on NODE_PATH.
+    process.env.NODE_PATH = [...paths, process.env.NODE_PATH].filter(Boolean).join(path.delimiter)
     nodeModule._initPaths()
 
     builtinModules.forEach(m => {
@@ -109,23 +111,43 @@ async function getCandidateLocationsInPluginDir (pluginDir: any): Promise<{ plug
     if (await fs.exists(pluginDir)) {
         const pluginNames = await fs.readdir(pluginDir)
         if (await fs.exists(path.join(pluginDir, 'package.json'))) {
-            candidateLocations.push({
-                pluginDir: path.dirname(pluginDir),
-                packageName: path.basename(pluginDir),
-            })
+            const directName = path.basename(pluginDir)
+            const parentBase = path.basename(path.dirname(pluginDir))
+            const packageName = parentBase.startsWith('@') ? `${parentBase}/${directName}` : directName
+            if ((directName.startsWith(PLUGIN_PREFIX) || directName.startsWith(LEGACY_PLUGIN_PREFIX)) && !PLUGIN_BLACKLIST.includes(packageName)) {
+                candidateLocations.push({
+                    pluginDir: parentBase.startsWith('@') ? path.dirname(path.dirname(pluginDir)) : path.dirname(pluginDir),
+                    packageName,
+                })
+            }
         }
 
-        const promises = []
+        const promises: Promise<unknown>[] = []
 
-        for (const packageName of pluginNames) {
-            if ((packageName.startsWith(PLUGIN_PREFIX) || packageName.startsWith(LEGACY_PLUGIN_PREFIX)) && !PLUGIN_BLACKLIST.includes(packageName)) {
+        const checkCandidate = (packageName: string): Promise<void> => {
+            const baseName = packageName.includes('/') ? packageName.split('/')[1] : packageName
+            if ((baseName.startsWith(PLUGIN_PREFIX) || baseName.startsWith(LEGACY_PLUGIN_PREFIX)) && !PLUGIN_BLACKLIST.includes(packageName)) {
                 const pluginPath = path.join(pluginDir, packageName)
                 const infoPath = path.join(pluginPath, 'package.json')
-                promises.push(fs.exists(infoPath).then(result => {
+                return fs.exists(infoPath).then(result => {
                     if (result) {
                         candidateLocations.push({ pluginDir, packageName })
                     }
-                }))
+                })
+            }
+            return Promise.resolve()
+        }
+
+        for (const entryName of pluginNames) {
+            if (entryName.startsWith('@')) {
+                const scopeDir = path.join(pluginDir, entryName)
+                promises.push(
+                    fs.readdir(scopeDir)
+                        .then(scopedNames => Promise.all(scopedNames.map(sub => checkCandidate(`${entryName}/${sub}`))))
+                        .catch(() => undefined),
+                )
+            } else {
+                promises.push(checkCandidate(entryName))
             }
         }
 
@@ -164,7 +186,8 @@ async function parsePluginInfo (pluginDir: string, packageName: string): Promise
     const pluginPath = path.join(pluginDir, packageName)
     const infoPath = path.join(pluginPath, 'package.json')
 
-    const name = packageName.startsWith(PLUGIN_PREFIX) ? packageName.substring(PLUGIN_PREFIX.length) : packageName.substring(LEGACY_PLUGIN_PREFIX.length)
+    const baseName = packageName.includes('/') ? packageName.split('/')[1] : packageName
+    const name = baseName.startsWith(PLUGIN_PREFIX) ? baseName.substring(PLUGIN_PREFIX.length) : baseName.substring(LEGACY_PLUGIN_PREFIX.length)
 
     try {
         const info = JSON.parse(await fs.readFile(infoPath, { encoding: 'utf-8' }))
@@ -173,8 +196,8 @@ async function parsePluginInfo (pluginDir: string, packageName: string): Promise
             return null
         }
 
-        let author = info.author
-        author = author.name || author
+        const rawAuthor = info.author
+        const author = (rawAuthor && typeof rawAuthor === 'object' ? rawAuthor.name : rawAuthor) ?? ''
 
         console.log(`Found ${name} in ${pluginDir}`)
 
@@ -201,10 +224,21 @@ export async function findPlugins (): Promise<PluginInfo[]> {
 
     const candidateLocations: { pluginDir: string, packageName: string }[] = await getPluginCandidateLocation(paths)
 
+    const builtinShortNames = new Set(
+        manifest.builtin.map(pkg => {
+            const base = pkg.includes('/') ? pkg.split('/')[1] : pkg
+            return base.startsWith(PLUGIN_PREFIX) ? base.substring(PLUGIN_PREFIX.length) : base
+        }),
+    )
+
     const foundPluginsPromises: Promise<PluginInfo|null>[] = []
     for (const { pluginDir, packageName } of candidateLocations) {
+        const baseName = packageName.includes('/') ? packageName.split('/')[1] : packageName
+        const shortName = baseName.startsWith(PLUGIN_PREFIX)
+            ? baseName.substring(PLUGIN_PREFIX.length)
+            : baseName.substring(LEGACY_PLUGIN_PREFIX.length)
 
-        if (builtinModules.includes(packageName) && pluginDir !== builtinPluginsPath) {
+        if ((builtinModules.includes(packageName) || builtinShortNames.has(shortName)) && pluginDir !== builtinPluginsPath) {
             continue
         }
 
@@ -228,8 +262,12 @@ export async function findPlugins (): Promise<PluginInfo[]> {
         }
     }
 
-    foundPlugins.sort((a, b) => a.name > b.name ? 1 : -1)
-    foundPlugins.sort((a, b) => a.isBuiltin < b.isBuiltin ? 1 : -1)
+    foundPlugins.sort((a, b) => {
+        if (a.isBuiltin !== b.isBuiltin) {
+            return a.isBuiltin ? -1 : 1
+        }
+        return a.name.localeCompare(b.name)
+    })
     return foundPlugins
 }
 
@@ -246,8 +284,8 @@ export async function loadPlugins (foundPlugins: PluginInfo[], progress: Progres
     progress(0, 1)
     for (const foundPlugin of foundPlugins) {
         pluginsPromises.push(new Promise(x => {
-            console.info(`Loading ${foundPlugin.name}: ${nodeRequire.resolve(foundPlugin.path)}`)
             try {
+                console.info(`Loading ${foundPlugin.name}: ${nodeRequire.resolve(foundPlugin.path)}`)
                 const packageModule = nodeRequire(foundPlugin.path)
                 if (foundPlugin.packageName.startsWith('tabby-')) {
                     cachedBuiltinModules[foundPlugin.packageName.replace('tabby-', 'terminus-')] = packageModule

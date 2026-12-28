@@ -1,9 +1,11 @@
 /* eslint-disable @typescript-eslint/explicit-module-boundary-types */
+import * as path from 'path'
 import { marker as _ } from '@biesbjerg/ngx-translate-extract-marker'
-import { BehaviorSubject, Observable, debounceTime, distinctUntilChanged, first, tap, switchMap, map } from 'rxjs'
+import { BehaviorSubject, Observable, Subject, debounceTime, distinctUntilChanged, first, tap, switchMap, map, takeUntil, shareReplay } from 'rxjs'
 import semverGt from 'semver/functions/gt'
+import semverValid from 'semver/functions/valid'
 
-import { Component, HostBinding, Input } from '@angular/core'
+import { Component, HostBinding, Input, OnDestroy } from '@angular/core'
 import { ConfigService, PlatformService, PluginInfo, TranslateService } from 'tabby-core'
 import { ElectronService } from 'tabby-electron'
 import { PluginManagerService } from '../services/pluginManager.service'
@@ -21,7 +23,7 @@ _('Select plugin folder')
     templateUrl: './pluginsSettingsTab.component.pug',
     styleUrls: ['./pluginsSettingsTab.component.scss'],
 })
-export class PluginsSettingsTabComponent {
+export class PluginsSettingsTabComponent implements OnDestroy {
     BusyState = BusyState
     @Input() availablePlugins$: Observable<PluginInfo[]>
     @Input() availablePluginsQuery$ = new BehaviorSubject<string>('')
@@ -37,6 +39,7 @@ export class PluginsSettingsTabComponent {
     installedPlugins$: PluginInfo[] = []
     installedFilter = ''
     availableFilter = ''
+    private destroyed$ = new Subject<void>()
 
     constructor (
         private config: ConfigService,
@@ -59,13 +62,30 @@ export class PluginsSettingsTabComponent {
                         this.availablePluginsReady = true
                     }))
                 }),
+                takeUntil(this.destroyed$),
+                shareReplay(1),
             )
-        this.availablePlugins$.pipe(first(), map((plugins: PluginInfo[]) => {
-            plugins.sort((a, b) => a.name > b.name ? 1 : -1)
-            return plugins
-        })).subscribe(available => {
+        this.availablePlugins$.pipe(
+            first(),
+            takeUntil(this.destroyed$),
+            map((plugins: PluginInfo[]) => {
+                return [...plugins].sort((a, b) => a.name.localeCompare(b.name))
+            }),
+        ).subscribe(available => {
+            const localPluginsRoot = path.resolve(this.pluginManager.userPluginsPath, 'local')
             for (const plugin of this.pluginManager.installedPlugins) {
-                this.knownUpgrades[plugin.name] = available.find(x => x.name === plugin.name && semverGt(x.version, plugin.version)) ?? null
+                const rel = plugin.path ? path.relative(localPluginsRoot, path.resolve(plugin.path)) : ''
+                const isLocal = !!rel && !rel.startsWith('..') && !path.isAbsolute(rel)
+                if (plugin.isBuiltin || isLocal) {
+                    this.knownUpgrades[plugin.name] = null
+                    continue
+                }
+                this.knownUpgrades[plugin.name] = available.find(x =>
+                    x.packageName === plugin.packageName &&
+                    !!semverValid(x.version) &&
+                    !!semverValid(plugin.version) &&
+                    semverGt(x.version, plugin.version),
+                ) ?? null
             }
         })
 
@@ -77,8 +97,22 @@ export class PluginsSettingsTabComponent {
                 switchMap(query => {
                     return this.pluginManager.listInstalled(query)
                 }),
+                takeUntil(this.destroyed$),
             ).subscribe(plugin => {
                 this.installedPlugins$ = plugin
+            })
+    }
+
+    ngOnDestroy (): void {
+        this.destroyed$.next()
+        this.destroyed$.complete()
+    }
+
+    private refreshInstalledList (): void {
+        this.pluginManager.listInstalled(this.installedPluginsQuery$.value)
+            .pipe(first(), takeUntil(this.destroyed$))
+            .subscribe(plugins => {
+                this.installedPlugins$ = plugins
             })
     }
 
@@ -98,6 +132,7 @@ export class PluginsSettingsTabComponent {
             const plugin = this.pluginManager.addLocalPlugin(result.filePaths[0])
             this.erroredPlugin = ''
             this.errorMessage = ''
+            this.refreshInstalledList()
             console.info('Added local plugin', plugin.name)
             this.config.requestRestart()
         } catch (err) {
@@ -124,11 +159,12 @@ export class PluginsSettingsTabComponent {
         try {
             await this.pluginManager.installPlugin(plugin)
             this.busy.delete(plugin.name)
+            this.refreshInstalledList()
             this.config.requestRestart()
         } catch (err) {
             console.error('Error installing plugin', plugin.name, err)
             this.erroredPlugin = plugin.name
-            this.errorMessage = err
+            this.errorMessage = err instanceof Error ? err.message : String(err)
             this.busy.delete(plugin.name)
             throw err
         }
@@ -139,11 +175,12 @@ export class PluginsSettingsTabComponent {
         try {
             await this.pluginManager.uninstallPlugin(plugin)
             this.busy.delete(plugin.name)
+            this.refreshInstalledList()
             this.config.requestRestart()
         } catch (err) {
             console.error('Error uninstalling plugin', plugin.name, err)
             this.erroredPlugin = plugin.name
-            this.errorMessage = err
+            this.errorMessage = err instanceof Error ? err.message : String(err)
             this.busy.delete(plugin.name)
             throw err
         }
@@ -159,7 +196,17 @@ export class PluginsSettingsTabComponent {
     }
 
     showPluginHomepage (plugin: PluginInfo) {
-        this.platform.openExternal(plugin.homepage ?? '')
+        if (!plugin.homepage) {
+            return
+        }
+        try {
+            const parsed = new URL(plugin.homepage)
+            if (parsed.protocol === 'http:' || parsed.protocol === 'https:') {
+                this.platform.openExternal(parsed.href)
+            }
+        } catch {
+            // Ignore malformed or non-HTTP(S) homepage URLs
+        }
     }
 
     isPluginEnabled (plugin: PluginInfo) {
