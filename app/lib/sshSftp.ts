@@ -4,6 +4,7 @@ import * as russh from 'russh'
 interface SFTPEntry {
     sftp: russh.SFTP
     handles: Map<string, russh.SFTPFile>
+    ownerWebContentsId?: number
 }
 
 /**
@@ -16,6 +17,7 @@ export class SFTPSessionRegistry {
     private sftps = new Map<string, SFTPEntry>()
     private mainSftp: russh.SFTP|null = null
     private mainSftpOpening: Promise<russh.SFTP>|null = null
+    private disposed = false
 
     /**
      * @param onClosed invoked once per renderer context when the shared SFTP
@@ -24,19 +26,32 @@ export class SFTPSessionRegistry {
      */
     constructor (private onClosed: (id: string) => void) { }
 
-    async open (client: russh.AuthenticatedSSHClient): Promise<string> {
+    async open (client: russh.AuthenticatedSSHClient, ownerWebContentsId?: number): Promise<string> {
+        if (this.disposed) {
+            throw new Error('SFTP registry is disposed')
+        }
         if (!this.mainSftp) {
             this.mainSftpOpening ??= this.openMainSftp(client).finally(() => {
                 this.mainSftpOpening = null
             })
             await this.mainSftpOpening
         }
-        if (!this.mainSftp) {
+        // eslint-disable-next-line @typescript-eslint/no-unnecessary-condition
+        if (this.disposed || !this.mainSftp) {
             throw new Error('SFTP session closed right after opening')
         }
         const id = uuidv4().toString()
-        this.sftps.set(id, { sftp: this.mainSftp, handles: new Map() })
+        this.sftps.set(id, { sftp: this.mainSftp, handles: new Map(), ownerWebContentsId })
         return id
+    }
+
+    /** Release all SFTP contexts owned by a window that exited/crashed. */
+    closeByOwner (ownerWebContentsId: number): void {
+        for (const [id, entry] of [...this.sftps.entries()]) {
+            if (entry.ownerWebContentsId === ownerWebContentsId) {
+                this.close(id)
+            }
+        }
     }
 
     /** Release one renderer's SFTP context without closing the shared channel. */
@@ -82,8 +97,13 @@ export class SFTPSessionRegistry {
             case 'open': {
                 const [p, mode] = args
                 const handle = await sftp.open(p, mode)
+                const entry = this.sftps.get(sftpId)
+                if (!entry) {
+                    void handle.shutdown().catch(() => undefined)
+                    throw new Error('SFTP session is closed')
+                }
                 const handleId = uuidv4().toString()
-                this.sftps.get(sftpId)!.handles.set(handleId, handle)
+                entry.handles.set(handleId, handle)
                 return handleId
             }
             case 'rmdir':
@@ -123,13 +143,18 @@ export class SFTPSessionRegistry {
             return
         }
         this.sftps.get(sftpId)!.handles.delete(handleId)
-        try {
-            await handle.shutdown()
-        } catch { /* already gone */ }
+        await handle.shutdown()
     }
 
     /** Drops every renderer context; used when the enclosing connection tears down. */
     dispose (): void {
+        this.disposed = true
+        for (const entry of this.sftps.values()) {
+            for (const handle of entry.handles.values()) {
+                void handle.shutdown().catch(() => undefined)
+            }
+            entry.handles.clear()
+        }
         this.sftps.clear()
         this.mainSftp = null
         this.mainSftpOpening = null
@@ -140,6 +165,10 @@ export class SFTPSessionRegistry {
         // NewChannel cannot be closed from JS: if activateSFTP() rejects, the
         // native layer owns the channel and cleans it up with the connection.
         const sftp = await client.activateSFTP(channel)
+        if (this.disposed) {
+            void Promise.resolve(sftp.close()).catch(() => undefined)
+            return sftp
+        }
         this.mainSftp = sftp
         sftp.closed$.subscribe(() => {
             if (this.mainSftp === sftp) {

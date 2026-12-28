@@ -149,6 +149,14 @@ interface ChannelEntry {
      * a time.
      */
     writeQueue: Promise<void>
+    /** False until the renderer has wired its `ssh:<conn>:ch:<ch>:*` listeners. */
+    /** Renderers that have finished `wire()` and sent `ssh:ch-ready`. */
+    readyOwners: Set<number>
+    eofReceived: boolean
+    closedReceived: boolean
+    /** Ref-counted stack of renderer webContentsIds holding this channel (top = active owner). */
+    owners: number[]
+    graceTimer?: ReturnType<typeof setTimeout>
 }
 
 /**
@@ -161,6 +169,7 @@ class SSHConnection {
     closed = false
     open = false
     attachers = new Set<number>()
+    private attacherCounts = new Map<number, number>()
     dependents = new Set<string>()
     owner: number|null = null
     client: russh.SSHClient|russh.AuthenticatedSSHClient|null = null
@@ -169,10 +178,12 @@ class SSHConnection {
     authUsername: string|null = null
 
     private channels = new Map<string, ChannelEntry>()
+    private activeAgents = new Set<russh.SSHAgentStream>()
     private sftp = new SFTPSessionRegistry(id => this.emit('sftp-closed', id))
     private pendingCallbacks = new Map<string, PendingCallback>()
     private forwardedPorts: ForwardedPort[] = []
     private savedPassword?: string
+    private x11ForwardingEnabled = false
     private graceTimer: ReturnType<typeof setTimeout>|null = null
     private destroying = false
     /** Set when the user dismissed an auth prompt — the connect failure is a cancellation, not a rejection. */
@@ -199,8 +210,59 @@ class SSHConnection {
         }
     }
 
+    addAttacher (webContentsId: number): void {
+        const next = (this.attacherCounts.get(webContentsId) ?? 0) + 1
+        this.attacherCounts.set(webContentsId, next)
+        this.attachers.add(webContentsId)
+    }
+
+    /** Decrements one proxy's claim for `webContentsId`; returns true when that window holds no more claims. */
+    removeAttacher (webContentsId: number): boolean {
+        const count = this.attacherCounts.get(webContentsId) ?? 0
+        if (count <= 1) {
+            this.attacherCounts.delete(webContentsId)
+            return this.attachers.delete(webContentsId)
+        }
+        this.attacherCounts.set(webContentsId, count - 1)
+        return false
+    }
+
+    /** Removes every claim held by a closed/reloaded window. */
+    dropAttacher (webContentsId: number): boolean {
+        this.attacherCounts.delete(webContentsId)
+        return this.attachers.delete(webContentsId)
+    }
+
     private emit (event: string, ...args: any[]): void {
         this.app.sendToWebContents(this.attachers, `ssh:${this.id}:${event}`, ...args)
+    }
+
+    private isChannelOwnerReady (entry: ChannelEntry): boolean {
+        const ownerId = this.activeChannelOwner(entry)
+        return ownerId !== undefined && entry.readyOwners.has(ownerId)
+    }
+
+    private activeChannelOwner (entry: ChannelEntry): number|undefined {
+        for (let i = entry.owners.length - 1; i >= 0; i--) {
+            const id = entry.owners[i]
+            if (this.attachers.has(id)) {
+                return id
+            }
+        }
+        return undefined
+    }
+
+    /** Routes a shell channel event strictly to its active owning window, never broadcasting to other windows on a shared connection. */
+    private emitChannel (chId: string, event: string, ...args: any[]): void {
+        const entry = this.channels.get(chId)
+        if (!entry) {
+            return
+        }
+        const ownerId = this.activeChannelOwner(entry)
+        if (ownerId === undefined) {
+            return
+        }
+        this.app.sendToWebContents([ownerId], `ssh:${this.id}:ch:${chId}:${event}`, ...args)
     }
 
     /** One-way user-facing notification; the owning renderer turns it into a toast. */
@@ -211,6 +273,9 @@ class SSHConnection {
     // ── UI callback bridge ────────────────────────────────────────────────
 
     private request (method: string, ...args: any[]): Promise<any> {
+        if (this.closed) {
+            return Promise.reject(new Error('SSH connection closed'))
+        }
         return new Promise((resolve, reject) => {
             const cbId = uuidv4()
             const pending: PendingCallback = { method, args, resolve, reject }
@@ -220,6 +285,11 @@ class SSHConnection {
     }
 
     private deliverCallback (cbId: string, pending: PendingCallback): void {
+        if (this.closed) {
+            this.pendingCallbacks.delete(cbId)
+            pending.reject(new Error('SSH connection closed'))
+            return
+        }
         if (this.owner == null) {
             return
         }
@@ -235,16 +305,19 @@ class SSHConnection {
     }
 
     /**
-     * Move UI callbacks to a new owner (or fail them when no window is left).
-     * Called on attach/detach/window close so a modal prompt can never hang on
-     * a renderer that no longer exists.
+     * Move UI callbacks to a new owner. When `owner` becomes `null` before
+     * authentication completes (`!this.open`), reject pending callbacks
+     * immediately because `ssh:attach` refuses unauthenticated connections.
      */
     handoffOwner (owner: number|null): void {
+        if (this.owner === owner) {
+            return
+        }
         this.owner = owner
-        if (owner == null) {
-            this.rejectPendingCallbacks('SSH owner window closed')
-        } else {
+        if (owner != null) {
             this.resendPendingCallbacks()
+        } else if (!this.open) {
+            this.rejectPendingCallbacks('SSH owner window closed')
         }
     }
 
@@ -287,9 +360,17 @@ class SSHConnection {
     async connect (): Promise<void> {
         try {
             await this.connectInner()
+            if (this.closed) {
+                this.cleanupResources()
+                return
+            }
             this.open = true
             this.emit('opened')
         } catch (err) {
+            if (this.closed) {
+                this.cleanupResources()
+                return
+            }
             const message = err instanceof Error ? err.message : String(err)
             this.emit('connect-failed', message)
             setImmediate(() => this.destroy())
@@ -300,6 +381,9 @@ class SSHConnection {
     private async connectInner (): Promise<void> {
         const options = this.options
         const allAuthMethods = await this.initAuthMethods()
+        if (this.closed) {
+            throw new Error('SSH connection closed')
+        }
 
         // eslint-disable-next-line @typescript-eslint/no-unnecessary-condition
         if (!options.algorithms) {
@@ -310,7 +394,14 @@ class SSHConnection {
         let transport: russh.SshTransport
         if (options.proxyCommand) {
             this.emitServiceMessage(`${MSG_PROXY_COMMAND} Using ${options.proxyCommand}`)
-            const argv = shellQuote.parse(options.proxyCommand) as string[]
+            const parsedTokens = shellQuote.parse(options.proxyCommand)
+            if (parsedTokens.some(item => typeof item === 'object' && 'op' in item)) {
+                throw new Error('Shell operators are not supported in ProxyCommand')
+            }
+            const argv = parsedTokens.filter((item): item is string => typeof item === 'string')
+            if (!argv.length) {
+                throw new Error('Empty proxy command')
+            }
             transport = await russh.SshTransport.newCommand(argv[0], argv.slice(1))
         } else if (this.jumpConnectionId) {
             const jump = this.manager.getConnection(this.jumpConnectionId)
@@ -341,7 +432,13 @@ class SSHConnection {
                 options.port ?? 22,
             )
         } else {
-            transport = await russh.SshTransport.newSocket(`${options.host.trim()}:${options.port ?? 22}`)
+            const host = options.host.trim()
+            const formattedHost = host.includes(':') && !host.startsWith('[') ? `[${host}]` : host
+            transport = await russh.SshTransport.newSocket(`${formattedHost}:${options.port ?? 22}`)
+        }
+        // eslint-disable-next-line @typescript-eslint/no-unnecessary-condition
+        if (this.closed) {
+            throw new Error('SSH connection closed')
         }
 
         this.client = await russh.SSHClient.connect(
@@ -410,7 +507,7 @@ class SSHConnection {
             this.client = authenticatedClient
         } else {
             try {
-                this.client.disconnect()
+                void Promise.resolve(this.client.disconnect()).catch(() => undefined)
             } catch { /* ignore */ }
             // Saved credentials are never discarded on failure: the server may
             // reject a valid password (lockout, IP restriction, PAM policy),
@@ -423,7 +520,9 @@ class SSHConnection {
         // Auth success
 
         if (this.savedPassword != null) {
-            await this.request('save-password', { password: this.savedPassword, username: this.authUsername })
+            const passwordToSave = this.savedPassword
+            this.savedPassword = undefined
+            await this.request('save-password', { password: passwordToSave, username: this.authUsername })
         }
 
         for (const fw of options.forwardedPorts) {
@@ -601,7 +700,6 @@ class SSHConnection {
         })
     }
 
-    // eslint-disable-next-line max-statements
     private async handleAuth (allAuthMethods: AuthMethod[]): Promise<russh.AuthenticatedSSHClient|null> {
         const client = this.client
         if (!(client instanceof russh.SSHClient)) {
@@ -611,7 +709,7 @@ class SSHConnection {
             throw new Error('No username')
         }
 
-        client.disconnect$.subscribe(() => {
+        const disconnectSub = client.disconnect$.subscribe(() => {
             // Auto auth and >=3 keys found
             if (!this.options.auth && allAuthMethods.filter(x => x.type === 'publickey').length >= 3) {
                 this.emitServiceMessage('The server has disconnected during authentication.')
@@ -620,7 +718,16 @@ class SSHConnection {
             }
         })
 
-        const noneResult = await client.authenticateNone(this.authUsername)
+        try {
+            return await this.handleAuthInner(client, allAuthMethods)
+        } finally {
+            disconnectSub.unsubscribe()
+        }
+    }
+
+    // eslint-disable-next-line max-statements
+    private async handleAuthInner (client: russh.SSHClient, allAuthMethods: AuthMethod[]): Promise<russh.AuthenticatedSSHClient|null> {
+        const noneResult = await client.authenticateNone(this.authUsername!)
         if (noneResult instanceof russh.AuthenticatedSSHClient) {
             return noneResult
         }
@@ -721,9 +828,9 @@ class SSHConnection {
                 try {
                     const key = await this.loadPrivateKey(method.name, method.contents)
                     this.emitServiceMessage(`Trying private key: ${method.name}`)
-                    this.activePrivateKey = true
                     const result = await client.authenticateWithKeyPair(this.authUsername, key, null)
                     if (result instanceof russh.AuthenticatedSSHClient) {
+                        this.activePrivateKey = true
                         return result
                     }
                     updateAuthPlan(result)
@@ -866,24 +973,43 @@ class SSHConnection {
         }
         if (fw.type === 'Local' || fw.type === 'Dynamic') {
             await fw.startLocalListener(async (accept, reject, sourceAddress, sourcePort, targetAddress, targetPort) => {
-                if (!(this.client instanceof russh.AuthenticatedSSHClient)) {
+                if (this.closed || !(this.client instanceof russh.AuthenticatedSSHClient)) {
                     reject()
                     return
                 }
-                const channel = await this.client.activateChannel(await this.client.openTCPForwardChannel({
-                    addressToConnectTo: targetAddress,
-                    portToConnectTo: targetPort,
-                    originatorAddress: sourceAddress ?? '127.0.0.1',
-                    originatorPort: sourcePort ?? 0,
-                }).catch(err => {
+                let channel: russh.Channel|null = null
+                try {
+                    const rawChannel = await this.client.openTCPForwardChannel({
+                        addressToConnectTo: targetAddress,
+                        portToConnectTo: targetPort,
+                        originatorAddress: sourceAddress ?? '127.0.0.1',
+                        originatorPort: sourcePort ?? 0,
+                    })
+                    channel = await this.client.activateChannel(rawChannel)
+                    // eslint-disable-next-line @typescript-eslint/no-unnecessary-condition
+                    if (this.closed) {
+                        void Promise.resolve(channel.close()).catch(() => undefined)
+                        reject()
+                        return
+                    }
+                    const socket = accept() as net.Socket|undefined
+                    if (!socket || socket.destroyed) {
+                        void Promise.resolve(channel.close()).catch(() => undefined)
+                        return
+                    }
+                    this.setupSocketChannelEvents(channel, socket)
+                } catch (err) {
+                    if (channel) {
+                        void Promise.resolve(channel.close()).catch(() => undefined)
+                    }
                     console.warn(`[ssh] Remote has rejected the forwarded connection to ${targetAddress}:${targetPort} via ${fw}: ${err}`)
                     reject()
-                    throw err
-                }))
-                const socket = accept()
-
-                this.setupSocketChannelEvents(channel, socket)
+                }
             }).then(() => {
+                if (this.closed) {
+                    fw.stopLocalListener()
+                    return
+                }
                 this.forwardedPorts.push(fw)
             }).catch(e => {
                 console.warn(`[ssh] Failed to forward port ${fw}: ${e}`)
@@ -897,24 +1023,38 @@ class SSHConnection {
                 console.warn(`[ssh] Remote rejected port forwarding for ${fw}: ${err}`)
                 throw err
             }
+            if (this.closed) {
+                void client.stopForwardingTCPPort(fw.host, fw.port).catch(() => undefined)
+                return
+            }
             this.forwardedPorts.push(fw)
         }
     }
 
-    async removePortForward (fw: ForwardedPort): Promise<void> {
+    async removePortForward (fw: ForwardedPortConfig): Promise<void> {
         const client = this.client
         if (!(client instanceof russh.AuthenticatedSSHClient)) {
             throw new Error('Cannot remove port forward before auth')
         }
-        if (fw.type === 'Local' || fw.type === 'Dynamic') {
-            fw.stopLocalListener()
-            this.forwardedPorts = this.forwardedPorts.filter(x => x !== fw)
+        const existing = this.forwardedPorts.find(x =>
+            x.type === fw.type &&
+            x.host === fw.host &&
+            x.port === fw.port &&
+            x.targetAddress === fw.targetAddress &&
+            x.targetPort === fw.targetPort,
+        )
+        if (!existing) {
+            return
         }
-        if (fw.type === 'Remote') {
-            await client.stopForwardingTCPPort(fw.host, fw.port)
-            this.forwardedPorts = this.forwardedPorts.filter(x => x !== fw)
+        if (existing.type === 'Local' || existing.type === 'Dynamic') {
+            existing.stopLocalListener()
+            this.forwardedPorts = this.forwardedPorts.filter(x => x !== existing)
         }
-        console.info(`[ssh] Stopped forwarding ${fw}`)
+        if (existing.type === 'Remote') {
+            await client.stopForwardingTCPPort(existing.host, existing.port)
+            this.forwardedPorts = this.forwardedPorts.filter(x => x !== existing)
+        }
+        console.info(`[ssh] Stopped forwarding ${existing}`)
     }
 
     listForwardedPorts (): ForwardedPortConfig[] {
@@ -937,81 +1077,198 @@ class SSHConnection {
         }
 
         client.tcpChannelOpen$.subscribe(async event => {
-            if (!(this.client instanceof russh.AuthenticatedSSHClient)) {
-                return
+            try {
+                if (!(this.client instanceof russh.AuthenticatedSSHClient)) {
+                    return
+                }
+
+                const channel = await this.client.activateChannel(event.channel)
+
+                const forward = this.forwardedPorts.find(x =>
+                    x.type === 'Remote' &&
+                    x.port === event.targetPort &&
+                    x.host === event.targetAddress,
+                )
+                if (!forward) {
+                    console.warn(`[ssh] Rejected incoming forwarded connection for unrecognized port ${event.targetAddress}:${event.targetPort}`)
+                    void Promise.resolve(channel.close()).catch(() => undefined)
+                    return
+                }
+
+                const socket = new net.Socket()
+                socket.connect(forward.targetPort, forward.targetAddress)
+                socket.on('error', e => {
+                    console.warn(`[ssh] Could not forward the remote connection to ${forward.targetAddress}:${forward.targetPort}: ${e}`)
+                    void Promise.resolve(channel.close()).catch(() => undefined)
+                })
+
+                this.setupSocketChannelEvents(channel, socket)
+            } catch (err) {
+                console.warn('[ssh] Failed to handle incoming TCP channel:', err)
             }
-
-            const channel = await this.client.activateChannel(event.channel)
-
-            const forward = this.forwardedPorts.find(x => x.port === event.targetPort && x.host === event.targetAddress)
-            if (!forward) {
-                console.warn(`[ssh] Rejected incoming forwarded connection for unrecognized port ${event.targetAddress}:${event.targetPort}`)
-                channel.close()
-                return
-            }
-
-            const socket = new net.Socket()
-            socket.connect(forward.targetPort, forward.targetAddress)
-            socket.on('error', e => {
-                console.warn(`[ssh] Could not forward the remote connection to ${forward.targetAddress}:${forward.targetPort}: ${e}`)
-                channel.close()
-            })
-
-            this.setupSocketChannelEvents(channel, socket)
         })
 
         client.x11ChannelOpen$.subscribe(async event => {
-            // eslint-disable-next-line @typescript-eslint/prefer-nullish-coalescing
-            const displaySpec = (this.config.x11Display || process.env.DISPLAY) ?? 'localhost:0'
-
-            if (!(this.client instanceof russh.AuthenticatedSSHClient)) {
-                return
-            }
-
-            const channel = await this.client.activateChannel(event.channel)
-
-            const target = resolveX11DisplaySpec(displaySpec)
-            const socket = new net.Socket()
             try {
-                await new Promise<void>((resolve, reject) => {
-                    socket.on('connect', () => resolve())
-                    socket.on('error', e => reject(e))
-                    socket.connect(target)
-                })
-                this.setupSocketChannelEvents(channel, socket)
-            } catch (e) {
-                this.emitServiceMessage(`${MSG_X} Could not connect to the X server: ${e}`)
-                this.emitServiceMessage(`    Trying display ${JSON.stringify(target)} (DISPLAY: ${displaySpec})`)
-                if (process.platform === 'win32') {
-                    this.emitServiceMessage('    To use X forwarding, you need a local X server, e.g. VcXsrv or Xming')
+                // eslint-disable-next-line @typescript-eslint/prefer-nullish-coalescing
+                const displaySpec = (this.config.x11Display || process.env.DISPLAY) ?? 'localhost:0'
+
+                if (!(this.client instanceof russh.AuthenticatedSSHClient)) {
+                    return
                 }
-                channel.close()
+
+                const channel = await this.client.activateChannel(event.channel)
+                if (this.closed || !this.x11ForwardingEnabled && !this.options.x11) {
+                    if (!this.closed) {
+                        console.warn('[ssh] Rejected unsolicited incoming X11 channel (X11 forwarding is disabled)')
+                    }
+                    void Promise.resolve(channel.close()).catch(() => undefined)
+                    return
+                }
+
+                const target = resolveX11DisplaySpec(displaySpec)
+                const socket = new net.Socket()
+                let channelClosed = false
+                const isChannelOrConnClosed = (): boolean => channelClosed || this.closed
+                const preConnectCloseSub = channel.closed$.subscribe(() => {
+                    channelClosed = true
+                    socket.destroy()
+                })
+                try {
+                    await new Promise<void>((resolve, reject) => {
+                        socket.on('connect', () => resolve())
+                        socket.on('error', e => reject(e))
+                        socket.connect(target)
+                    })
+                    preConnectCloseSub.unsubscribe()
+                    if (isChannelOrConnClosed() || socket.destroyed) {
+                        socket.destroy()
+                        void Promise.resolve(channel.close()).catch(() => undefined)
+                        return
+                    }
+                    this.setupSocketChannelEvents(channel, socket)
+                } catch (e) {
+                    preConnectCloseSub.unsubscribe()
+                    socket.destroy()
+                    if (!isChannelOrConnClosed()) {
+                        this.emitServiceMessage(`${MSG_X} Could not connect to the X server: ${e}`)
+                        this.emitServiceMessage(`    Trying display ${JSON.stringify(target)} (DISPLAY: ${displaySpec})`)
+                        if (process.platform === 'win32') {
+                            this.emitServiceMessage('    To use X forwarding, you need a local X server, e.g. VcXsrv or Xming')
+                        }
+                    }
+                    void Promise.resolve(channel.close()).catch(() => undefined)
+                }
+            } catch (err) {
+                console.warn('[ssh] Failed to handle incoming X11 channel:', err)
             }
         })
 
         client.agentChannelOpen$.subscribe(async newChannel => {
-            if (!(this.client instanceof russh.AuthenticatedSSHClient)) {
-                return
+            try {
+                if (!(this.client instanceof russh.AuthenticatedSSHClient)) {
+                    return
+                }
+
+                const channel = await this.client.activateChannel(newChannel)
+                if (this.closed || !this.options.agentForward) {
+                    if (!this.closed) {
+                        console.warn('[ssh] Rejected unsolicited incoming SSH agent channel (agent forwarding is disabled)')
+                    }
+                    void Promise.resolve(channel.close()).catch(() => undefined)
+                    return
+                }
+
+                let channelClosed = false
+                let connectedAgent: russh.SSHAgentStream|null = null
+                const closeAgent = (agent: russh.SSHAgentStream|null) => {
+                    if (!agent) {
+                        return
+                    }
+                    this.activeAgents.delete(agent)
+                    try {
+                        void Promise.resolve(agent.close()).catch(() => undefined)
+                    } catch { /* already closed */ }
+                }
+                channel.closed$.subscribe(() => {
+                    channelClosed = true
+                    closeAgent(connectedAgent)
+                    connectedAgent = null
+                })
+
+                const spec = await this.getAgentConnectionSpec()
+                // eslint-disable-next-line @typescript-eslint/no-unnecessary-condition
+                if (!spec || this.closed || channelClosed) {
+                    void Promise.resolve(channel.close()).catch(() => undefined)
+                    return
+                }
+
+                let agent: russh.SSHAgentStream|null = null
+                try {
+                    agent = await russh.SSHAgentStream.connect(spec)
+                } catch (err) {
+                    console.warn('[ssh] Failed to connect to SSH agent:', err)
+                    void Promise.resolve(channel.close()).catch(() => undefined)
+                    return
+                }
+                // eslint-disable-next-line @typescript-eslint/no-unnecessary-condition
+                if (this.closed || channelClosed) {
+                    closeAgent(agent)
+                    void Promise.resolve(channel.close()).catch(() => undefined)
+                    return
+                }
+                connectedAgent = agent
+                this.activeAgents.add(agent)
+                const activeAgent = agent
+                let toAgentWriteQueue: Promise<void> = Promise.resolve()
+                channel.data$.subscribe(data => {
+                    toAgentWriteQueue = enqueueWrite(
+                        toAgentWriteQueue,
+                        () => Promise.resolve(activeAgent.write(data)),
+                        () => {
+                            closeAgent(activeAgent)
+                            void Promise.resolve(channel.close()).catch(() => undefined)
+                        },
+                    )
+                })
+                let agentWriteQueue: Promise<void> = Promise.resolve()
+                activeAgent.data$.subscribe({
+                    next: data => {
+                        agentWriteQueue = enqueueWrite(agentWriteQueue, () => channel.write(data), () => undefined)
+                    },
+                    error: err => {
+                        console.warn('[ssh] Agent stream error:', err)
+                        closeAgent(activeAgent)
+                        void Promise.resolve(channel.close()).catch(() => undefined)
+                    },
+                    complete: () => {
+                        this.activeAgents.delete(activeAgent)
+                        agentWriteQueue = agentWriteQueue.then(() =>
+                            Promise.resolve(channel.close()).catch(() => undefined),
+                        )
+                    },
+                })
+            } catch (err) {
+                console.warn('[ssh] Failed to handle incoming agent channel:', err)
             }
-
-            const channel = await this.client.activateChannel(newChannel)
-
-            const spec = await this.getAgentConnectionSpec()
-            if (!spec) {
-                await channel.close()
-                return
-            }
-
-            const agent = await russh.SSHAgentStream.connect(spec)
-            channel.data$.subscribe(data => agent.write(data))
-            agent.data$.subscribe(data => channel.write(data).catch(() => undefined), undefined, () => channel.close())
-            channel.closed$.subscribe(() => agent.close())
         })
     }
 
     private setupSocketChannelEvents (channel: russh.Channel, socket: net.Socket): void {
         channel.data$.subscribe({
-            next: data => socket.write(data),
+            next: data => {
+                if (socket.destroyed || !socket.writable) {
+                    void Promise.resolve(channel.close()).catch(() => undefined)
+                    return
+                }
+                if (socket.writableLength > 32 * 1024 * 1024) {
+                    console.warn('[ssh] Forwarded socket write buffer exceeded 32 MiB; closing slow consumer')
+                    socket.destroy()
+                    void Promise.resolve(channel.close()).catch(() => undefined)
+                    return
+                }
+                socket.write(data)
+            },
             error: err => {
                 console.error('channel data error:', err)
                 socket.destroy()
@@ -1047,60 +1304,230 @@ class SSHConnection {
 
         channel.closed$.subscribe(() => socket.destroy())
 
-        socket.on('error', () => channel.close())
+        socket.on('error', () => {
+            void Promise.resolve(channel.close()).catch(() => undefined)
+        })
 
-        socket.on('close', () => channel.close())
+        socket.on('close', () => {
+            writeQueue = writeQueue.then(() => Promise.resolve(channel.close()).catch(() => undefined))
+        })
 
-        socket.on('end', () => channel.eof())
+        socket.on('end', () => {
+            writeQueue = writeQueue.then(() => Promise.resolve(channel.eof()).catch(() => undefined))
+        })
     }
 
     // ── shell channels ────────────────────────────────────────────────────
 
-    async openShellChannel (options: { x11: boolean, command?: string|null }): Promise<string> {
+    async openShellChannel (options: { x11: boolean, command?: string|null }, ownerWebContentsId?: number): Promise<string> {
         const client = this.client
         if (!(client instanceof russh.AuthenticatedSSHClient)) {
             throw new Error('Cannot open shell channel before auth')
         }
         const ch = await client.activateChannel(await client.openSessionChannel())
-        await ch.requestPTY('xterm-256color', {
-            columns: 80,
-            rows: 24,
-            pixHeight: 0,
-            pixWidth: 0,
-        })
-        if (options.x11) {
-            await ch.requestX11Forwarding({
-                singleConnection: false,
-                authProtocol: 'MIT-MAGIC-COOKIE-1',
-                authCookie: crypto.randomBytes(16).toString('hex'),
-                screenNumber: 0,
+        if (this.closed) {
+            void Promise.resolve(ch.close()).catch(() => undefined)
+            throw new Error('SSH connection closed')
+        }
+        try {
+            await ch.requestPTY('xterm-256color', {
+                columns: 80,
+                rows: 24,
+                pixHeight: 0,
+                pixWidth: 0,
             })
-        }
-        if (this.options.agentForward) {
-            await ch.requestAgentForwarding()
-        }
-        if (options.command) {
-            await ch.requestExec(options.command)
-        } else {
-            await ch.requestShell()
+            if (options.x11) {
+                await ch.requestX11Forwarding({
+                    singleConnection: false,
+                    authProtocol: 'MIT-MAGIC-COOKIE-1',
+                    authCookie: crypto.randomBytes(16).toString('hex'),
+                    screenNumber: 0,
+                })
+                this.x11ForwardingEnabled = true
+            }
+            if (this.options.agentForward) {
+                await ch.requestAgentForwarding()
+            }
+            if (options.command) {
+                await ch.requestExec(options.command)
+            } else {
+                await ch.requestShell()
+            }
+            // eslint-disable-next-line @typescript-eslint/no-unnecessary-condition
+            if (this.closed || ownerWebContentsId !== undefined && !this.attachers.has(ownerWebContentsId)) {
+                throw new Error('SSH connection closed')
+            }
+        } catch (err) {
+            void Promise.resolve(ch.close()).catch(() => undefined)
+            throw err
         }
 
         const chId = uuidv4().toString()
+        const queue = new DataQueue(data => this.emitChannel(chId, 'data', data), {
+            maxBufferBytes: 16 * 1024 * 1024,
+        })
+        // Buffer early output and eof/closed until the renderer receives chId
+        // and wires its IPC listeners (`ssh:ch-ready`), preventing lost MOTD
+        // chunks, leaked inFlight bytes, or missed quick-exit zombie tabs.
+        queue.setDeliveryPaused(true)
         const entry: ChannelEntry = {
             channel: ch,
-            queue: new DataQueue(data => this.emit(`ch:${chId}:data`, data)),
+            queue,
             writeQueue: Promise.resolve(),
+            readyOwners: new Set<number>(),
+            eofReceived: false,
+            closedReceived: false,
+            owners: ownerWebContentsId !== undefined ? [ownerWebContentsId] : [],
         }
         this.channels.set(chId, entry)
 
         ch.data$.subscribe(data => entry.queue.push(data))
-        ch.eof$.subscribe(() => this.emit(`ch:${chId}:eof`))
+        ch.eof$.subscribe(() => {
+            entry.eofReceived = true
+            // Hold EOF while no ready owning renderer is attached (cross-window transfer gap)
+            // so buffered tail output and EOF are replayed once the target attaches.
+            if (this.isChannelOwnerReady(entry)) {
+                entry.eofReceived = false
+                entry.queue.flush()
+                this.emitChannel(chId, 'eof')
+            }
+        })
         ch.closed$.subscribe(() => {
-            this.emit(`ch:${chId}:closed`)
-            this.channels.delete(chId)
+            entry.closedReceived = true
+            if (this.isChannelOwnerReady(entry)) {
+                entry.closedReceived = false
+                entry.queue.flush()
+                entry.queue.stop()
+                this.emitChannel(chId, 'closed')
+                this.channels.delete(chId)
+            }
         })
 
         return chId
+    }
+
+    private flushChannelTerminalEvents (chId: string, entry: ChannelEntry): void {
+        if (!this.isChannelOwnerReady(entry)) {
+            return
+        }
+        if (entry.eofReceived) {
+            entry.eofReceived = false
+            entry.queue.flush()
+            this.emitChannel(chId, 'eof')
+        }
+        if (entry.closedReceived) {
+            entry.closedReceived = false
+            entry.queue.flush()
+            entry.queue.stop()
+            this.emitChannel(chId, 'closed')
+            this.channels.delete(chId)
+        }
+    }
+
+    markChannelReady (chId: string, senderWebContentsId?: number): void {
+        const entry = this.channels.get(chId)
+        if (!entry) {
+            return
+        }
+        const ownerId = senderWebContentsId ?? this.activeChannelOwner(entry)
+        if (ownerId !== undefined) {
+            entry.readyOwners.add(ownerId)
+        }
+        if (this.isChannelOwnerReady(entry)) {
+            entry.queue.resumeDelivery()
+            this.flushChannelTerminalEvents(chId, entry)
+        }
+    }
+
+    private cancelChannelGrace (entry: ChannelEntry): void {
+        if (entry.graceTimer) {
+            clearTimeout(entry.graceTimer)
+            entry.graceTimer = undefined
+        }
+    }
+
+    private armChannelGrace (chId: string, entry: ChannelEntry): void {
+        if (Boolean(entry.graceTimer) || entry.owners.length > 0 || this.closed) {
+            return
+        }
+        entry.graceTimer = setTimeout(() => {
+            entry.graceTimer = undefined
+            if (this.channels.get(chId) === entry && !entry.owners.length) {
+                this.closeChannel(chId)
+            }
+        }, GRACE_PERIOD_MS)
+        entry.graceTimer.unref()
+    }
+
+    setChannelOwner (chId: string, ownerWebContentsId: number, pauseUntilReady = false): void {
+        const entry = this.channels.get(chId)
+        if (!entry) {
+            return
+        }
+        this.cancelChannelGrace(entry)
+        entry.owners.push(ownerWebContentsId)
+        if (pauseUntilReady) {
+            // Pause delivery until the newly attaching renderer finishes
+            // `shell.wire()` and sends `ssh:ch-ready`, eliminating the
+            // cross-process race between `ssh:attach` and listener wiring.
+            entry.readyOwners.delete(ownerWebContentsId)
+            entry.queue.setDeliveryPaused(true)
+        }
+    }
+
+    detachChannelOwner (chId: string, senderWebContentsId: number): void {
+        const entry = this.channels.get(chId)
+        if (!entry) {
+            return
+        }
+        // Remove only one ref-counted claim for this window so a same-window
+        // handoff does not strip the newly attached proxy's claim.
+        const idx = entry.owners.lastIndexOf(senderWebContentsId)
+        if (idx !== -1) {
+            entry.owners.splice(idx, 1)
+        }
+        if (!entry.owners.includes(senderWebContentsId)) {
+            entry.readyOwners.delete(senderWebContentsId)
+        }
+        if (!this.isChannelOwnerReady(entry)) {
+            entry.queue.setDeliveryPaused(true)
+            if (!entry.owners.length) {
+                this.armChannelGrace(chId, entry)
+            }
+        } else {
+            entry.queue.resumeDelivery()
+            this.flushChannelTerminalEvents(chId, entry)
+        }
+    }
+
+    closeChannelForSender (chId: string, senderWebContentsId: number): void {
+        const entry = this.channels.get(chId)
+        if (!entry) {
+            return
+        }
+        const idx = entry.owners.lastIndexOf(senderWebContentsId)
+        if (idx === -1) {
+            // Foreign window cannot close a channel it does not own.
+            if (entry.owners.length > 0) {
+                return
+            }
+            this.closeChannel(chId)
+            return
+        }
+        entry.owners.splice(idx, 1)
+        if (!entry.owners.includes(senderWebContentsId)) {
+            entry.readyOwners.delete(senderWebContentsId)
+        }
+        if (!entry.owners.length) {
+            this.closeChannel(chId)
+            return
+        }
+        if (this.isChannelOwnerReady(entry)) {
+            entry.queue.resumeDelivery()
+            this.flushChannelTerminalEvents(chId, entry)
+        } else {
+            entry.queue.setDeliveryPaused(true)
+        }
     }
 
     channelExists (chId: string): boolean {
@@ -1141,7 +1568,7 @@ class SSHConnection {
             return
         }
         try {
-            entry.channel.resizePTY({ columns, rows, pixHeight: 0, pixWidth: 0 })
+            void Promise.resolve(entry.channel.resizePTY({ columns, rows, pixHeight: 0, pixWidth: 0 })).catch(() => undefined)
         } catch { /* channel may have just closed */ }
     }
 
@@ -1149,14 +1576,107 @@ class SSHConnection {
         this.channels.get(chId)?.queue.ack(length)
     }
 
+    closeChannel (chId: string): void {
+        const entry = this.channels.get(chId)
+        if (!entry) {
+            return
+        }
+        this.cancelChannelGrace(entry)
+        this.channels.delete(chId)
+        entry.queue.stop()
+        try {
+            void Promise.resolve(entry.channel.close()).catch(() => undefined)
+        } catch { /* already gone */ }
+    }
+
+    resetInFlight (senderWebContentsId: number, chId?: string): void {
+        if (chId) {
+            const entry = this.channels.get(chId)
+            if (entry && this.activeChannelOwner(entry) === senderWebContentsId && entry.readyOwners.has(senderWebContentsId)) {
+                entry.queue.resumeDelivery()
+                this.flushChannelTerminalEvents(chId, entry)
+            }
+            return
+        }
+        for (const [id, entry] of [...this.channels.entries()]) {
+            if (this.activeChannelOwner(entry) === senderWebContentsId && entry.readyOwners.has(senderWebContentsId)) {
+                entry.queue.resumeDelivery()
+                this.flushChannelTerminalEvents(id, entry)
+            }
+        }
+    }
+
+    setDeliveryPaused (paused: boolean): void {
+        for (const entry of this.channels.values()) {
+            entry.queue.setDeliveryPaused(paused)
+        }
+    }
+
     // ── SFTP ──────────────────────────────────────────────────────────────
 
-    async openSFTP (): Promise<string> {
+    async openSFTP (ownerWebContentsId?: number): Promise<string> {
         const client = this.client
         if (!(client instanceof russh.AuthenticatedSSHClient)) {
             throw new Error('Cannot open SFTP session before auth')
         }
-        return this.sftp.open(client)
+        const sftpId = await this.sftp.open(client, ownerWebContentsId)
+        if (this.closed || ownerWebContentsId !== undefined && !this.attachers.has(ownerWebContentsId)) {
+            this.sftp.close(sftpId)
+            throw new Error('SSH connection closed')
+        }
+        return sftpId
+    }
+
+    /** Release SFTP handles and shell channels solely owned by a closed/crashed window. */
+    releaseWindowResources (webContentsId: number): void {
+        this.sftp.closeByOwner(webContentsId)
+        for (const [chId, entry] of [...this.channels.entries()]) {
+            if (!entry.owners.includes(webContentsId)) {
+                continue
+            }
+            entry.owners = entry.owners.filter(id => id !== webContentsId)
+            entry.readyOwners.delete(webContentsId)
+            if (!entry.owners.length) {
+                this.closeChannel(chId)
+            } else if (this.isChannelOwnerReady(entry)) {
+                entry.queue.resumeDelivery()
+                this.flushChannelTerminalEvents(chId, entry)
+            } else {
+                entry.queue.setDeliveryPaused(true)
+            }
+        }
+    }
+
+    private cleanupResources (): void {
+        this.savedPassword = undefined
+        for (const fw of this.forwardedPorts) {
+            fw.stopLocalListener()
+        }
+        this.forwardedPorts = []
+        for (const agent of this.activeAgents) {
+            try {
+                void Promise.resolve(agent.close()).catch(() => undefined)
+            } catch { /* already closed */ }
+        }
+        this.activeAgents.clear()
+        for (const entry of this.channels.values()) {
+            this.cancelChannelGrace(entry)
+            entry.queue.stop()
+            try {
+                void Promise.resolve(entry.channel.close()).catch(() => undefined)
+            } catch { /* already gone */ }
+        }
+        this.channels.clear()
+        this.sftp.dispose()
+        if (this.client) {
+            const client = this.client
+            this.client = null
+            try {
+                void Promise.resolve(client.disconnect()).catch(() => undefined)
+            } catch {
+                // russh may throw SendError when closing an already-closed connection
+            }
+        }
     }
 
     /** Release one renderer's SFTP context without closing the shared channel. */
@@ -1212,26 +1732,7 @@ class SSHConnection {
         this.closed = true
         this.cancelGrace()
         this.rejectPendingCallbacks('SSH connection closed')
-
-        for (const fw of this.forwardedPorts) {
-            fw.stopLocalListener()
-        }
-        for (const entry of this.channels.values()) {
-            entry.queue.stop()
-            try {
-                entry.channel.close()
-            } catch { /* already gone */ }
-        }
-        this.channels.clear()
-        this.sftp.dispose()
-        if (this.client) {
-            try {
-                this.client.disconnect()
-            } catch {
-                // russh may throw SendError when closing an already-closed connection
-            }
-        }
-        this.client = null
+        this.cleanupResources()
 
         if (this.jumpConnectionId) {
             const jump = this.manager.getConnection(this.jumpConnectionId)
@@ -1247,14 +1748,14 @@ class SSHConnection {
 }
 
 export class SSHConnectionManager {
-    private connections: Record<string, SSHConnection|undefined> = {}
+    private connections: Record<string, SSHConnection|undefined> = Object.create(null)
 
     init (app: Application): void {
         ipcMain.on('ssh:spawn', (event, options: SSHConnectionOptions, config: SSHConfigSnapshot, jumpConnectionId: string|null) => {
             const id = uuidv4().toString()
             event.returnValue = id
             const conn = new SSHConnection(id, app, this, options, config, jumpConnectionId ?? null)
-            conn.attachers.add(event.sender.id)
+            conn.addAttacher(event.sender.id)
             conn.owner = event.sender.id
             this.connections[id] = conn
             void conn.connect()
@@ -1262,13 +1763,17 @@ export class SSHConnectionManager {
 
         ipcMain.on('ssh:attach', (event, id, channelId?: string) => {
             const conn = this.connections[id]
-            // Claim a live transfer atomically. A stale channel must not leave
-            // a window holding a connection that it never started using.
-            if (!conn || conn.closed || channelId && (!conn.open || !conn.channelExists(channelId))) {
+            // Only allow attaching to an authenticated/open connection so an
+            // in-flight auth dialog cannot be hijacked across tabs.
+            if (!conn || conn.closed || !conn.open || channelId && !conn.channelExists(channelId)) {
                 event.returnValue = null
                 return
             }
-            conn.attachers.add(event.sender.id)
+            const senderId = event.sender.id
+            conn.addAttacher(senderId)
+            if (channelId) {
+                conn.setChannelOwner(channelId, senderId, true)
+            }
             conn.cancelGrace()
             event.returnValue = {
                 open: conn.open,
@@ -1276,7 +1781,14 @@ export class SSHConnectionManager {
                 usedPrivateKey: conn.activePrivateKey,
                 forwardedPorts: conn.listForwardedPorts(),
             }
-            conn.handoffOwner(event.sender.id)
+            // Defer callback handoff and any already-ready channel resume by
+            // one tick so the renderer finishes wire() after sendSync returns.
+            setImmediate(() => {
+                if (!conn.closed && conn.attachers.has(senderId)) {
+                    conn.resetInFlight(senderId, channelId)
+                    conn.handoffOwner(senderId)
+                }
+            })
         })
 
         ipcMain.on('ssh:detach', (event, id) => {
@@ -1284,9 +1796,17 @@ export class SSHConnectionManager {
             if (!conn) {
                 return
             }
-            conn.attachers.delete(event.sender.id)
-            if (conn.owner === event.sender.id) {
-                conn.handoffOwner([...conn.attachers].pop() ?? null)
+            if (conn.removeAttacher(event.sender.id)) {
+                if (conn.owner === event.sender.id) {
+                    conn.handoffOwner([...conn.attachers].pop() ?? null)
+                }
+                if (!conn.attachers.size) {
+                    if (!conn.open && !conn.dependents.size) {
+                        conn.destroy()
+                        return
+                    }
+                    conn.setDeliveryPaused(true)
+                }
             }
             conn.armGrace()
         })
@@ -1303,8 +1823,7 @@ export class SSHConnectionManager {
             // remaining tabs). Killing it unconditionally tears the connection
             // down underneath every other window. A jump host also stays alive
             // while a transferred connection still depends on its transport.
-            conn.attachers.delete(event.sender.id)
-            if (conn.owner === event.sender.id) {
+            if (conn.removeAttacher(event.sender.id) && conn.owner === event.sender.id) {
                 conn.handoffOwner([...conn.attachers].pop() ?? null)
             }
             if (conn.attachers.size === 0 && !conn.dependents.size) {
@@ -1343,12 +1862,28 @@ export class SSHConnectionManager {
             this.connections[connId]?.ackChannelData(chId, length)
         })
 
+        ipcMain.on('ssh:ch-ready', (event, connId, chId) => {
+            this.connections[connId]?.markChannelReady(chId, event.sender.id)
+        })
+
+        ipcMain.on('ssh:ch-detach', (event, connId, chId) => {
+            this.connections[connId]?.detachChannelOwner(chId, event.sender.id)
+        })
+
+        ipcMain.on('ssh:ch-close', (event, connId, chId) => {
+            this.connections[connId]?.closeChannelForSender(chId, event.sender.id)
+        })
+
         ipcMain.on('ssh:cb-response', (_event, connId, cbId, payload) => {
             this.connections[connId]?.handleCallbackResponse(cbId, payload)
         })
 
-        ipcMain.handle('ssh:open-shell', (_event, connId, options) => {
-            return this.connections[connId]?.openShellChannel(options)
+        ipcMain.handle('ssh:open-shell', (event, connId, options) => {
+            const conn = this.connections[connId]
+            if (!conn) {
+                throw new Error('Connection is gone')
+            }
+            return conn.openShellChannel(options, event.sender.id)
         })
 
         ipcMain.handle('ssh:forward-add', async (_event, connId, fw: ForwardedPortConfig) => {
@@ -1370,19 +1905,19 @@ export class SSHConnectionManager {
                 return { ok: false, error: 'Connection is gone' }
             }
             try {
-                await conn.removePortForward(new ForwardedPortHost(fw))
+                await conn.removePortForward(fw)
                 return { ok: true }
             } catch (e) {
                 return { ok: false, error: String(e) }
             }
         })
 
-        ipcMain.handle('ssh:sftp-open', async (_event, connId) => {
+        ipcMain.handle('ssh:sftp-open', async (event, connId) => {
             const conn = this.connections[connId]
             if (!conn) {
                 throw new Error('Connection is gone')
             }
-            return conn.openSFTP()
+            return conn.openSFTP(event.sender.id)
         })
 
         ipcMain.handle('ssh:sftp-op', (_event, connId, sftpId, op, args) => {
@@ -1398,15 +1933,27 @@ export class SSHConnectionManager {
         })
 
         ipcMain.handle('ssh:sftp-handle-read', (_event, connId, sftpId, handleId) => {
-            return this.connections[connId]?.sftpHandleRead(sftpId, handleId)
+            const conn = this.connections[connId]
+            if (!conn) {
+                throw new Error('Connection is gone')
+            }
+            return conn.sftpHandleRead(sftpId, handleId)
         })
 
         ipcMain.handle('ssh:sftp-handle-write', (_event, connId, sftpId, handleId, chunk) => {
-            return this.connections[connId]?.sftpHandleWrite(sftpId, handleId, chunk)
+            const conn = this.connections[connId]
+            if (!conn) {
+                throw new Error('Connection is gone')
+            }
+            return conn.sftpHandleWrite(sftpId, handleId, chunk)
         })
 
-        ipcMain.handle('ssh:sftp-handle-close', (_event, connId, sftpId, handleId) => {
-            return this.connections[connId]?.sftpHandleClose(sftpId, handleId)
+        ipcMain.handle('ssh:sftp-handle-close', async (_event, connId, sftpId, handleId) => {
+            const conn = this.connections[connId]
+            if (!conn) {
+                return
+            }
+            await conn.sftpHandleClose(sftpId, handleId)
         })
     }
 
@@ -1425,9 +1972,17 @@ export class SSHConnectionManager {
             if (!conn) {
                 continue
             }
-            if (conn.attachers.delete(webContentsId)) {
+            conn.releaseWindowResources(webContentsId)
+            if (conn.dropAttacher(webContentsId)) {
                 if (conn.owner === webContentsId) {
                     conn.handoffOwner([...conn.attachers].pop() ?? null)
+                }
+                if (!conn.attachers.size) {
+                    if (!conn.open && !conn.dependents.size) {
+                        conn.destroy()
+                        continue
+                    }
+                    conn.setDeliveryPaused(true)
                 }
                 conn.armGrace()
             }

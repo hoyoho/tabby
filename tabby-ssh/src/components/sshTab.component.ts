@@ -2,7 +2,7 @@ import { marker as _ } from '@biesbjerg/ngx-translate-extract-marker'
 import colors from 'ansi-colors'
 import { Component, Injector, HostListener, Input, TemplateRef, ViewChild } from '@angular/core'
 import { NgbModal } from '@ng-bootstrap/ng-bootstrap'
-import { ProfilesService, GetRecoveryTokenOptions, RecoveryToken } from 'tabby-core'
+import { ProfilesService, GetRecoveryTokenOptions, RecoveryToken, SubscriptionContainer } from 'tabby-core'
 import { BaseTerminalTabComponent, ConnectableTerminalTabComponent } from 'tabby-terminal'
 import { SSHService } from '../services/ssh.service'
 import { KeyboardInteractivePrompt, SSHSession } from '../session/ssh'
@@ -33,6 +33,9 @@ export class SSHTabComponent extends ConnectableTerminalTabComponent<SSHProfile>
       * multiplex retry must not reconnect and prompt the user all over. */
     private noRetryOnFailure = false
     private transferredSessionAttached = false
+    private tabDestroyed = false
+    private pendingSSHSessions = new Set<SSHSession>()
+    private sshSessionHandlers = new SubscriptionContainer()
 
     /** Set by the recovery provider when re-attaching a live connection. */
     @Input() restoreConnectionId?: string|null
@@ -110,6 +113,9 @@ export class SSHTabComponent extends ConnectableTerminalTabComponent<SSHProfile>
         if (!this.restoreChannelId) { return true }
         const ssh = this.restoreConnectionId && this.restoreConnection(this.restoreConnectionId, this.restoreChannelId)
         if (!ssh) { return false }
+        this.bindSSHSession(ssh)
+        // eslint-disable-next-line @typescript-eslint/no-unnecessary-condition
+        this.sshMultiplexer?.addSession(ssh)
         this.createShellSession(ssh).attachTransferredChannel(this.restoreChannelId, this.pendingOutput)
         this.transferredSessionAttached = true
         this.restoreConnectionId = null
@@ -118,52 +124,17 @@ export class SSHTabComponent extends ConnectableTerminalTabComponent<SSHProfile>
         return true
     }
 
-    // eslint-disable-next-line max-statements
-    async setupOneSession (injector: Injector, profile: SSHProfile, multiplex = true, restoreConnectionId?: string|null): Promise<SSHSession> {
-        let session: SSHSession|null = null
-        let jumpSession: SSHSession|null = null
-
-        if (restoreConnectionId && multiplex && profile.options.reuseSession) {
-            session = this.restoreConnection(restoreConnectionId)
-        }
-
-        if (!session) {
-            session = await this.sshMultiplexer.getSession(profile)
-        }
-
-        if (!multiplex || !session || !profile.options.reuseSession) {
-            session = new SSHSession(injector, profile)
-
-            if (profile.options.jumpHost) {
-                const jumpConnection = (await this.profilesService.getProfiles()).find(x => x.id === profile.options.jumpHost)
-
-                if (!jumpConnection) {
-                    throw new Error(`${profile.options.host}: jump host "${profile.options.jumpHost}" not found in your config`)
-                }
-
-                jumpSession = await this.setupOneSession(
-                    this.injector,
-                    this.profilesService.getConfigProxyForProfile<SSHProfile>(jumpConnection),
-                )
-
-                jumpSession.ref()
-                session.willDestroy$.subscribe(() => jumpSession!.unref())
-                jumpSession.willDestroy$.subscribe(() => {
-                    if (session?.open) {
-                        session.destroy()
-                    }
-                })
-            }
-        }
-
-        session = session!
-
-        this.attachSessionHandler(session.serviceMessage$, msg => {
+    private bindSSHSession (session: SSHSession): void {
+        // Bind SSHSession-level streams on a dedicated container so that
+        // createShellSession() -> setSession() -> detachSessionHandlers() does
+        // not wipe them out immediately after connect.
+        this.sshSessionHandlers.cancelAll()
+        this.sshSessionHandlers.subscribe(session.serviceMessage$, msg => {
             msg = msg.replace(/\n/g, '\r\n      ')
             this.write(`\r${colors.black.bgWhite(' SSH ')} ${msg}\r\n`)
         })
 
-        this.attachSessionHandler(session.notification$, notification => {
+        this.sshSessionHandlers.subscribe(session.notification$, notification => {
             if (notification.level === 'error') {
                 this.notifications.error(notification.message, notification.details)
             } else if (notification.level === 'notice') {
@@ -173,16 +144,104 @@ export class SSHTabComponent extends ConnectableTerminalTabComponent<SSHProfile>
             }
         })
 
-        this.attachSessionHandler(session.willDestroy$, () => {
+        this.sshSessionHandlers.subscribe(session.willDestroy$, () => {
             this.activeKIPrompt = null
         })
 
-        this.attachSessionHandler(session.keyboardInteractivePrompt$, prompt => {
+        this.sshSessionHandlers.subscribe(session.keyboardInteractivePrompt$, prompt => {
             this.activeKIPrompt = prompt
             setTimeout(() => {
                 this.frontend?.scrollToBottom()
             })
         })
+    }
+
+    // eslint-disable-next-line max-statements
+    async setupOneSession (
+        injector: Injector,
+        profile: SSHProfile,
+        multiplex = true,
+        restoreConnectionId?: string|null,
+        visitedJumpHosts = new Set<string>(),
+    ): Promise<SSHSession> {
+        if (profile.id) {
+            if (visitedJumpHosts.has(profile.id)) {
+                throw new Error(`${profile.options.host}: circular jump host configuration detected for "${profile.name}"`)
+            }
+            visitedJumpHosts = new Set(visitedJumpHosts)
+            visitedJumpHosts.add(profile.id)
+        }
+        let session: SSHSession|null = null
+        let jumpSession: SSHSession|null = null
+        let createdFresh = false
+
+        if (restoreConnectionId && multiplex && profile.options.reuseSession) {
+            session = this.restoreConnection(restoreConnectionId)
+            if (session) {
+                // eslint-disable-next-line @typescript-eslint/no-unnecessary-condition
+                void this.sshMultiplexer?.addSession(session).catch(() => undefined)
+            }
+        }
+
+        if (!session) {
+            session = await this.sshMultiplexer.getSession(profile)
+            if (this.tabDestroyed) {
+                throw new Error('Tab closed')
+            }
+        }
+
+        if (!multiplex || !session || !profile.options.reuseSession) {
+            session = new SSHSession(injector, profile)
+            createdFresh = true
+            this.pendingSSHSessions.add(session)
+
+            if (profile.options.jumpHost) {
+                const jumpConnection = (await this.profilesService.getProfiles()).find(x => x.id === profile.options.jumpHost)
+                if (this.tabDestroyed) {
+                    this.pendingSSHSessions.delete(session)
+                    void session.destroy()
+                    throw new Error('Tab closed')
+                }
+
+                if (!jumpConnection) {
+                    this.pendingSSHSessions.delete(session)
+                    void session.destroy()
+                    throw new Error(`${profile.options.host}: jump host "${profile.options.jumpHost}" not found in your config`)
+                }
+
+                try {
+                    jumpSession = await this.setupOneSession(
+                        this.injector,
+                        this.profilesService.getConfigProxyForProfile<SSHProfile>(jumpConnection),
+                        true,
+                        null,
+                        visitedJumpHosts,
+                    )
+                } catch (e) {
+                    this.pendingSSHSessions.delete(session)
+                    void session.destroy()
+                    throw e
+                }
+
+                jumpSession.ref()
+                const jumpDestroySub = jumpSession.willDestroy$.subscribe(() => {
+                    void session?.destroy()
+                })
+                session.willDestroy$.subscribe(() => {
+                    jumpDestroySub.unsubscribe()
+                    jumpSession!.unref()
+                })
+                // eslint-disable-next-line @typescript-eslint/no-unnecessary-condition
+                if (this.tabDestroyed) {
+                    this.pendingSSHSessions.delete(session)
+                    void session.destroy()
+                    throw new Error('Tab closed')
+                }
+            }
+        }
+
+        session = session!
+        this.bindSSHSession(session)
 
         if (!session.open) {
             this.write('\r\n' + colors.black.bgWhite(' SSH ') + ` Connecting to ${session.profile.name}\r\n`)
@@ -192,6 +251,10 @@ export class SSHTabComponent extends ConnectableTerminalTabComponent<SSHProfile>
             try {
                 await session.start({ jumpConnectionId: jumpSession?.getID() ?? null })
             } catch (e) {
+                if (createdFresh) {
+                    this.pendingSSHSessions.delete(session)
+                    void session.destroy()
+                }
                 // The user just went through the whole connect/auth UX on this
                 // fresh connection (prompts, cancels, failures) — mark it so
                 // the outer multiplex retry does not run it all again.
@@ -201,7 +264,18 @@ export class SSHTabComponent extends ConnectableTerminalTabComponent<SSHProfile>
                 this.stopSpinner()
             }
 
-            this.sshMultiplexer.addSession(session)
+            if (this.tabDestroyed) {
+                if (createdFresh) {
+                    this.pendingSSHSessions.delete(session)
+                    void session.destroy()
+                }
+                throw new Error('Tab closed')
+            }
+
+            this.pendingSSHSessions.delete(session)
+            void this.sshMultiplexer.addSession(session).catch(() => undefined)
+        } else if (createdFresh) {
+            this.pendingSSHSessions.delete(session)
         }
 
         return session
@@ -211,9 +285,8 @@ export class SSHTabComponent extends ConnectableTerminalTabComponent<SSHProfile>
         if (this.frontend) {
             // Session was closed abruptly
             this.write('\r\n' + colors.black.bgWhite(' SSH ') + ` ${this.sshSession?.profile.options.host}: session closed\r\n`)
-
-            super.onSessionDestroyed()
         }
+        super.onSessionDestroyed()
     }
 
     private createShellSession (ssh: SSHSession): SSHShellSession {
@@ -233,8 +306,20 @@ export class SSHTabComponent extends ConnectableTerminalTabComponent<SSHProfile>
 
     private async initializeSessionMaybeMultiplex (multiplex = true): Promise<void> {
         const ssh = await this.setupOneSession(this.injector, this.profile, multiplex, this.restoreConnectionId)
+        if (this.tabDestroyed) {
+            // Balance ownership if a fresh unreferenced connection returned
+            // just as the tab closed so neither it nor its jump host leaks.
+            ssh.ref()
+            ssh.unref()
+            return
+        }
         const session = this.createShellSession(ssh)
         await session.start()
+        // eslint-disable-next-line @typescript-eslint/no-unnecessary-condition
+        if (this.tabDestroyed) {
+            void session.destroy()
+            return
+        }
         this.restoreConnectionId = null
         this.restoreChannelId = null
 
@@ -273,6 +358,9 @@ export class SSHTabComponent extends ConnectableTerminalTabComponent<SSHProfile>
         } catch (e) {
             this.restoreConnectionId = null
             this.restoreChannelId = null
+            if (this.tabDestroyed) {
+                return
+            }
             // eslint-disable-next-line @typescript-eslint/no-unnecessary-condition
             if (this.noRetryOnFailure) {
                 // A fresh connection already failed with full auth UX —
@@ -284,6 +372,10 @@ export class SSHTabComponent extends ConnectableTerminalTabComponent<SSHProfile>
             try {
                 await this.initializeSessionMaybeMultiplex(false)
             } catch (err) {
+                // eslint-disable-next-line @typescript-eslint/no-unnecessary-condition
+                if (this.tabDestroyed) {
+                    return
+                }
                 console.error('SSH session initialization failed', err)
                 this.write(colors.black.bgRed(' X ') + ' ' + colors.red(err.message) + '\r\n')
                 return
@@ -299,7 +391,7 @@ export class SSHTabComponent extends ConnectableTerminalTabComponent<SSHProfile>
             token.savedState = this.savedState
             if (options.includeTerminalModes) {
                 token.terminalModes = this.terminalModes
-                token.pendingOutput = this.session?.snapshotInitialDataBuffer().toString() ?? this.pendingOutput
+                token.pendingOutput = this.session?.snapshotInitialDataBuffer().toString('latin1') ?? this.pendingOutput
             }
         }
         return {
@@ -339,6 +431,16 @@ export class SSHTabComponent extends ConnectableTerminalTabComponent<SSHProfile>
                 cancelId: 1,
             },
         )).response === 0
+    }
+
+    ngOnDestroy (): void {
+        this.tabDestroyed = true
+        for (const pending of this.pendingSSHSessions) {
+            void pending.destroy()
+        }
+        this.pendingSSHSessions.clear()
+        this.sshSessionHandlers.cancelAll()
+        super.ngOnDestroy()
     }
 
     async openSFTP (): Promise<void> {

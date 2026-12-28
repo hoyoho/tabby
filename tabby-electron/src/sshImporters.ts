@@ -103,60 +103,107 @@ function resolveSSHIncludePath (value: string): string {
 
 interface ParsedSSHConfig {
     config: SSHConfig
-    // Newest mtime across the config file and every file it Includes, so the
-    // import cache is invalidated when an included file changes — not only
-    // when the top-level ~/.ssh/config does.
-    mtime: number
+    // Sorted list of `filePath:mtimeMs` pairs across the root config and every
+    // Included file, so deleting an included file or adding an older file
+    // immediately invalidates the cache.
+    fileMtimes: string[]
+}
+
+// Split an OpenSSH Include value into whitespace-separated patterns while
+// preserving quoted paths containing spaces (e.g. `Include "my hosts/*.conf"`).
+function splitSSHIncludePatterns (value: string): string[] {
+    const patterns: string[] = []
+    let current = ''
+    let quote: string|null = null
+    for (const ch of value.trim()) {
+        if (quote) {
+            if (ch === quote) {
+                quote = null
+            } else {
+                current += ch
+            }
+        } else if (ch === '"' || ch === '\'') {
+            quote = ch
+        } else if (/\s/.test(ch)) {
+            if (current) {
+                patterns.push(current)
+                current = ''
+            }
+        } else {
+            current += ch
+        }
+    }
+    if (current) {
+        patterns.push(current)
+    }
+    return patterns
 }
 
 // Read the SSH config file recursively, merging any Include directives and
-// tracking the newest mtime among all files involved.
+// tracking every involved file's mtime for exact cache invalidation.
 async function parseSSHConfigFile (
     filePath: string,
     visited = new Set<string>(),
 ): Promise<ParsedSSHConfig> {
+    const resolvedPath = path.resolve(filePath)
+    const visitKey = process.platform === 'win32' ? resolvedPath.toLowerCase() : resolvedPath
     // If we've already processed this file, return an empty config to avoid infinite recursion
-    if (visited.has(filePath)) {
-        return { config: SSHConfig.parse(''), mtime: 0 }
+    if (visited.has(visitKey)) {
+        return { config: SSHConfig.parse(''), fileMtimes: [] }
     }
-    visited.add(filePath)
+    visited.add(visitKey)
 
     let raw = ''
     let mtime = 0
     try {
-        mtime = (await fs.stat(filePath)).mtimeMs
-        raw = await fs.readFile(filePath, 'utf8')
+        mtime = (await fs.stat(resolvedPath)).mtimeMs
+        raw = await fs.readFile(resolvedPath, 'utf8')
     } catch (err) {
         if ((err as { code?: string }).code !== 'ENOENT') {
-            console.error(`Error reading SSH config file: ${filePath}`, err)
+            console.error(`Error reading SSH config file: ${resolvedPath}`, err)
         }
-        return { config: SSHConfig.parse(''), mtime: 0 }
+        return { config: SSHConfig.parse(''), fileMtimes: [] }
     }
 
     const parsed = SSHConfig.parse(raw)
     const merged = SSHConfig.parse('')
+    const fileMtimes: string[] = [`${resolvedPath}:${mtime}`]
     for (const entry of parsed) {
         if (entry.type === LineType.DIRECTIVE && entry.param.toLowerCase() === 'include') {
             const directive = entry as Directive
-            if (typeof directive.value !== 'string') {
-                continue
-            }
+            const rawPatterns: string[] = typeof directive.value === 'string'
+                ? splitSSHIncludePatterns(directive.value)
+                : Array.isArray(directive.value)
+                    ? directive.value
+                        .map(item => typeof item === 'string' ? item : (item as { val?: string }).val ?? '')
+                        .filter(Boolean)
+                    : []
 
-            const matches = glob.sync(resolveSSHIncludePath(directive.value))
-            for (const match of matches) {
-                const stat = await fs.stat(match)
-                if (stat.isDirectory()) {
-                    continue
+            for (const rawPattern of rawPatterns) {
+                const resolvedPattern = resolveSSHIncludePath(rawPattern).replace(/\\/g, '/')
+                const matches = glob.sync(resolvedPattern)
+                for (const match of matches) {
+                    let isDirectory = false
+                    try {
+                        isDirectory = (await fs.stat(match)).isDirectory()
+                    } catch {
+                        // Skip broken symlinks or unreadable entries rather than
+                        // aborting the entire SSH config import.
+                        continue
+                    }
+                    if (isDirectory) {
+                        continue
+                    }
+                    const included = await parseSSHConfigFile(match, visited)
+                    fileMtimes.push(...included.fileMtimes)
+                    merged.push(...included.config)
                 }
-                const included = await parseSSHConfigFile(match, visited)
-                mtime = Math.max(mtime, included.mtime)
-                merged.push(...included.config)
             }
         } else {
             merged.push(entry)
         }
     }
-    return { config: merged, mtime }
+    return { config: merged, fileMtimes }
 }
 
 // Function to convert an SSH Profile name into a sha256 hash-based ID
@@ -184,7 +231,7 @@ async function convertHostToSSHProfile (host: string, settings: Record<string, s
     const options = {}
 
     function convertToForwardedPortDescriptor (forwardType: PortForwardType.Local | PortForwardType.Remote | PortForwardType.Dynamic, details: string): ForwardedPortConfig {
-        const detailsParts = details.split(/\s/)
+        const detailsParts = details.trim().split(/\s+/)
         const bindParts = detailsParts[0].trim().split(':')
         if (bindParts.length === 1) {
             bindParts.unshift('127.0.0.1')
@@ -332,7 +379,7 @@ async function convertToSSHProfiles (config: SSHConfig): Promise<PartialProfile<
         // names
         // If this is a genuine entry rather than a Comment...
         // ... and there is a 'Host' Parameter
-        if (entry.type === LineType.DIRECTIVE && entry.param === 'Host') {
+        if (entry.type === LineType.DIRECTIVE && entry.param.toLowerCase() === 'host') {
 
             // for each Name in this entry
             const hostList: string[] = []
@@ -351,14 +398,14 @@ async function convertToSSHProfiles (config: SSHConfig): Promise<PartialProfile<
             // into an SSHProfile. OpenSSH defaults HostName to the Host alias when it is omitted.
             for (const host of hostList) {
                 if (noWildCardsInName(host)) {
-                    if (!(host in myMap)) {
+                    if (!myMap.has(host)) {
                         // NOTE: SSHConfig.compute() lies about the return types
                         const configuration: Record<string, string | string[] | object[]> = config.compute(host)
                         const hasHostName = Object.keys(configuration).some(key => key.toLowerCase() === 'hostname')
                         if (!hasHostName) {
                             configuration.HostName = host
                         }
-                        myMap[host] = await convertHostToSSHProfile(host, configuration)
+                        myMap.set(host, await convertHostToSSHProfile(host, configuration))
                     }
                 }
             }
@@ -366,16 +413,16 @@ async function convertToSSHProfiles (config: SSHConfig): Promise<PartialProfile<
     }
     // Convert the values from the map into a list of Partial SSHProfiles sorted
     // by Hostname
-    return Object.keys(myMap).sort().map(key => myMap[key])
+    return [...myMap.keys()].sort().map(key => myMap.get(key)!)
 }
 
 
 let _openSSHCache: PartialProfile<SSHProfile>[] | null = null
-let _openSSHCacheMtime: number | null = null
+let _openSSHCacheKey: string | null = null
 let _openSSHCachePromise: Promise<PartialProfile<SSHProfile>[]> | null = null
 
 interface SSHProfileDiskCache {
-    mtime: number
+    cacheKey?: string
     profiles: PartialProfile<SSHProfile>[]
 }
 
@@ -397,9 +444,10 @@ export class OpenSSHImporter extends SSHProfileImporter {
 
         _openSSHCachePromise = (async () => {
             try {
-                const { config, mtime } = await parseSSHConfigFile(configPath)
+                const { config, fileMtimes } = await parseSSHConfigFile(configPath)
+                const cacheKey = fileMtimes.sort().join('\n')
 
-                if (_openSSHCache && _openSSHCacheMtime === mtime) {
+                if (_openSSHCache && _openSSHCacheKey === cacheKey) {
                     return _openSSHCache
                 }
 
@@ -408,18 +456,18 @@ export class OpenSSHImporter extends SSHProfileImporter {
                     const diskCache: SSHProfileDiskCache = JSON.parse(
                         await fs.readFile(this.diskCachePath, 'utf8'),
                     )
-                    if (diskCache.mtime === mtime) {
+                    if (diskCache.cacheKey === cacheKey) {
                         _openSSHCache = diskCache.profiles
-                        _openSSHCacheMtime = mtime
+                        _openSSHCacheKey = cacheKey
                         return _openSSHCache
                     }
                 } catch { /* no cache or invalid */ }
 
                 _openSSHCache = await convertToSSHProfiles(config)
-                _openSSHCacheMtime = mtime
+                _openSSHCacheKey = cacheKey
 
                 // Save to disk cache (fire and forget)
-                fs.writeFile(this.diskCachePath, JSON.stringify({ mtime, profiles: _openSSHCache }))
+                fs.writeFile(this.diskCachePath, JSON.stringify({ cacheKey, profiles: _openSSHCache }))
                     .catch(() => { /* ignore write errors */ })
 
                 return _openSSHCache
@@ -460,11 +508,18 @@ export class StaticFileImporter extends SSHProfileImporter {
             return []
         }
 
-        return Promise.all((yaml.load(content) as PartialProfile<SSHProfile>[]).map(async item => ({
-            ...item,
-            id: await deriveID(item.name),
-            type: 'ssh',
-        })))
+        const loaded = yaml.load(content)
+        if (!Array.isArray(loaded)) {
+            return []
+        }
+
+        return Promise.all(loaded
+            .filter((item): item is PartialProfile<SSHProfile> => !!item && typeof item === 'object' && typeof item.name === 'string')
+            .map(async item => ({
+                ...item,
+                id: await deriveID(item.name),
+                type: 'ssh',
+            })))
     }
 }
 
@@ -479,11 +534,17 @@ export class PrivateKeyLocator extends AutoPrivateKeyLocator {
         }
         for (const file of await fs.readdir(keysPath)) {
             if (/^id_[\w\d]+$/.test(file)) {
-                const privateKeyContents = await fs.readFile(
-                    path.join(keysPath, file),
-                    { encoding: null },
-                )
-                results.push([file, privateKeyContents])
+                const fullPath = path.join(keysPath, file)
+                try {
+                    const stat = await fs.stat(fullPath)
+                    if (!stat.isFile()) {
+                        continue
+                    }
+                    const privateKeyContents = await fs.readFile(fullPath, { encoding: null })
+                    results.push([file, privateKeyContents])
+                } catch {
+                    // Skip unreadable entries rather than aborting all key discovery.
+                }
             }
         }
         return results

@@ -85,6 +85,7 @@ export class SSHSession {
     private wired = false
     private refCount = 0
     private destroyHandled = false
+    private abortStart: ((err: Error) => void)|null = null
     private serviceMessage = new Subject<string>()
     private keyboardInteractivePrompt = new Subject<KeyboardInteractivePrompt>()
     private notification = new Subject<SSHNotification>()
@@ -128,6 +129,13 @@ export class SSHSession {
     }
 
     async start (options?: { jumpConnectionId?: string|null }): Promise<void> {
+        if (this.wired || this.connId) {
+            this.unwire()
+            if (this.connId) {
+                this.bridge.unregisterSession(this.connId)
+                this.connId = null
+            }
+        }
         // The profile password is a secret — it never crosses into the main
         // process; stored credentials are fetched through the callback bridge.
         // IPC needs structured-cloneable data: build an explicit whitelist of
@@ -175,14 +183,7 @@ export class SSHSession {
         this.bridge.registerSession(id, this)
 
         await new Promise<void>((resolve, reject) => {
-            const cleanup = () => {
-                // eslint-disable-next-line @typescript-eslint/no-use-before-define
-                ipcRenderer.off(`ssh:${id}:opened`, onOpened)
-                // eslint-disable-next-line @typescript-eslint/no-use-before-define
-                ipcRenderer.off(`ssh:${id}:connect-failed`, onFailed)
-                // eslint-disable-next-line @typescript-eslint/no-use-before-define
-                ipcRenderer.off(`ssh:${id}:destroyed`, onDestroyed)
-            }
+            let cleanup = (): void => undefined
             const onOpened = () => {
                 cleanup()
                 resolve()
@@ -194,6 +195,16 @@ export class SSHSession {
             const onDestroyed = () => {
                 cleanup()
                 reject(new Error('Connection failed'))
+            }
+            cleanup = () => {
+                this.abortStart = null
+                ipcRenderer.off(`ssh:${id}:opened`, onOpened)
+                ipcRenderer.off(`ssh:${id}:connect-failed`, onFailed)
+                ipcRenderer.off(`ssh:${id}:destroyed`, onDestroyed)
+            }
+            this.abortStart = err => {
+                cleanup()
+                reject(err)
             }
             ipcRenderer.on(`ssh:${id}:opened`, onOpened)
             ipcRenderer.on(`ssh:${id}:connect-failed`, onFailed)
@@ -302,6 +313,7 @@ export class SSHSession {
         }
         this.destroyHandled = true
         this.open = false
+        this.abortStart?.(new Error('SSH session closed'))
         this.willDestroy.next()
         this.willDestroy.complete()
         this.serviceMessage.complete()

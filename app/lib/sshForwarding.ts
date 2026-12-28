@@ -23,14 +23,20 @@ export class ForwardedPort implements ForwardedPortConfig {
 
     async startLocalListener (callback: (accept: () => net.Socket, reject: () => void, sourceAddress: string|null, sourcePort: number|null, targetAddress: string, targetPort: number) => void): Promise<void> {
         if (this.type === 'Local') {
-            const listener = this.listener = net.createServer(s => callback(
-                () => s,
-                () => s.destroy(),
-                s.remoteAddress ?? null,
-                s.remotePort ?? null,
-                this.targetAddress,
-                this.targetPort,
-            ))
+            const listener = this.listener = net.createServer(s => {
+                // Guard against ECONNRESET before the async SSH channel setup
+                // attaches setupSocketChannelEvents — unhandled socket 'error'
+                // would crash the Electron main process.
+                s.on('error', () => s.destroy())
+                callback(
+                    () => s,
+                    () => s.destroy(),
+                    s.remoteAddress ?? null,
+                    s.remotePort ?? null,
+                    this.targetAddress,
+                    this.targetPort,
+                )
+            })
             return new Promise((resolve, reject) => {
                 listener.listen(this.port, this.host)
                 listener.on('error', reject)
@@ -77,6 +83,11 @@ export class ForwardedPort implements ForwardedPortConfig {
 export class ForwardedPortHost extends ForwardedPort {
     constructor (config: ForwardedPortConfig) {
         super()
-        Object.assign(this, config)
+        this.type = config.type
+        this.host = config.host
+        this.port = config.port
+        this.targetAddress = config.targetAddress
+        this.targetPort = config.targetPort
+        this.description = config.description
     }
 }

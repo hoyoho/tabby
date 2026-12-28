@@ -43,6 +43,7 @@ export class SSHShellChannelProxy {
         ipcRenderer.on(`ssh:${this.connId}:ch:${this.id}:eof`, this.eofListener)
         ipcRenderer.on(`ssh:${this.connId}:ch:${this.id}:closed`, this.closedListener)
         ipcRenderer.on(`ssh:${this.connId}:ch:${this.id}:drained`, this.drainedListener)
+        ipcRenderer.send('ssh:ch-ready', this.connId, this.id)
     }
 
     unwire (): void {
@@ -89,6 +90,20 @@ export class SSHShellChannelProxy {
         ipcRenderer.send('ssh:ch-ack', this.connId, this.id, length)
     }
 
+    detach (): void {
+        if (!this.unwired) {
+            ipcRenderer.send('ssh:ch-detach', this.connId, this.id)
+        }
+        this.unwire()
+    }
+
+    close (): void {
+        if (!this.unwired) {
+            ipcRenderer.send('ssh:ch-close', this.connId, this.id)
+        }
+        this.unwire()
+    }
+
     private dataListener = (_e: IpcRendererEvent, data: Buffer) => this.data$.next(Buffer.from(data))
     private eofListener = () => this.eof$.next()
     private closedListener = () => {
@@ -120,6 +135,8 @@ export class SSHShellSession extends BaseSession {
     get serviceMessage$ (): Observable<string> { return this.serviceMessage }
     private serviceMessage = new Subject<string>()
     private ssh: SSHSession|null
+    private retained = false
+    private sshSubscriptions: { unsubscribe: () => void }[] = []
     private destroying = false
 
     /**
@@ -137,7 +154,6 @@ export class SSHShellSession extends BaseSession {
         super(injector.get(LogService).create(`ssh-shell-${profile.options.host}-${profile.options.port}`))
         this.ssh = ssh
         this.setLoginScriptsOptions(this.profile.options)
-        this.ssh.serviceMessage$.subscribe(m => this.serviceMessage.next(m))
         this.middleware.push(new UTF8SplitterMiddleware())
         this.middleware.push(new InputProcessor(profile.options.input))
     }
@@ -153,9 +169,10 @@ export class SSHShellSession extends BaseSession {
         }
 
         ssh.ref()
-        ssh.willDestroy$.subscribe(() => {
+        this.retained = true
+        this.sshSubscriptions.push(ssh.willDestroy$.subscribe(() => {
             this.destroy()
-        })
+        }))
         return { ssh, connId }
     }
 
@@ -163,7 +180,7 @@ export class SSHShellSession extends BaseSession {
     attachTransferredChannel (channelId: string, pendingOutput?: string): void {
         const { connId } = this.retainConnection()
         if (pendingOutput) {
-            this.restoreInitialDataBuffer(Buffer.from(pendingOutput))
+            this.restoreInitialDataBuffer(Buffer.from(pendingOutput, 'latin1'))
         }
         this.wireChannel(connId, channelId)
     }
@@ -171,12 +188,27 @@ export class SSHShellSession extends BaseSession {
     async start (): Promise<void> {
         const { ssh, connId } = this.retainConnection()
         this.logger.debug('Opening shell')
-        const chId = await ssh.openShellChannel({ x11: this.profile.options.x11 }).catch(err => {
-            if (err.toString().includes('Unable to request X11')) {
+        let chId = ''
+        try {
+            chId = await ssh.openShellChannel({ x11: this.profile.options.x11 })
+        } catch (err) {
+            for (const sub of this.sshSubscriptions) {
+                sub.unsubscribe()
+            }
+            this.sshSubscriptions = []
+            if (this.retained) {
+                this.retained = false
+                ssh.unref()
+            }
+            if (String(err).includes('Unable to request X11')) {
                 this.emitServiceMessage('    Make sure `xauth` is installed on the remote side')
             }
             throw new Error(`Remote rejected opening a shell channel: ${err}`)
-        })
+        }
+        if (this.destroying) {
+            ipcRenderer.send('ssh:ch-close', connId, chId)
+            return
+        }
 
         this.wireChannel(connId, chId)
         this.loginScriptProcessor?.executeUnconditionalScripts()
@@ -184,14 +216,17 @@ export class SSHShellSession extends BaseSession {
 
     private wireChannel (connId: string, chId: string): void {
         const shell = this.shell = new SSHShellChannelProxy(connId, chId)
-        shell.wire()
 
         this.open = true
         this.logger.debug('Shell open')
 
         shell.data$.subscribe(data => {
-            shell.ackData(data.length)
-            this.emitOutput(data)
+            const byteLength = data.length
+            try {
+                this.emitOutput(data)
+            } finally {
+                this.deferAck(() => shell.ackData(byteLength))
+            }
         })
 
         shell.eof$.subscribe(() => {
@@ -209,6 +244,10 @@ export class SSHShellSession extends BaseSession {
                 this.destroy()
             }
         })
+
+        // Subscribe before wiring IPC listeners and sending ssh:ch-ready so no
+        // event can arrive before its handler is attached.
+        shell.wire()
     }
 
     emitServiceMessage (msg: string): void {
@@ -245,23 +284,33 @@ export class SSHShellSession extends BaseSession {
         }
         this.destroying = true
         this.logger.debug('Closing shell')
+        for (const sub of this.sshSubscriptions) {
+            sub.unsubscribe()
+        }
+        this.sshSubscriptions = []
         this.serviceMessage.complete()
         if (this.keepPTYAlive) {
             // The tab is transferring to another window: release renderer
             // state only, the main-process connection/channels stay alive.
             this.releaseRendererState()
-            this.shell?.unwire()
+            this.shell?.detach()
             this.shell = undefined
-            this.ssh?.releaseForTransfer()
+            if (this.retained) {
+                this.retained = false
+                this.ssh?.releaseForTransfer()
+            }
             this.ssh = null
             return
         }
         this.kill()
-        this.ssh?.unref()
+        this.shell?.close()
+        this.shell = undefined
+        if (this.retained) {
+            this.retained = false
+            this.ssh?.unref()
+        }
         this.ssh = null
         await super.destroy()
-        this.shell?.unwire()
-        this.shell = undefined
     }
 
     async getChildProcesses (): Promise<any[]> {
