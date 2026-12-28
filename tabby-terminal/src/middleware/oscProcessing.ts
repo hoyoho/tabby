@@ -1,9 +1,16 @@
-import * as os from 'os'
 import { Subject, Observable } from 'rxjs'
 import { SessionMiddleware } from '../api/middleware'
 
 const OSCPrefix = Buffer.from('\x1b]')
+const OSC52Prefix = Buffer.from('\x1b]52;')
 const OSCSuffixes = [Buffer.from('\x07'), Buffer.from('\x1b\\')]
+const MAX_OSC_BUFFER = 64 * 1024
+// OSC 52 clipboard payloads (base64) routinely exceed 64 KiB in neovim/tmux;
+// allow up to 2 MiB (~1.5 MiB UTF-8) specifically for OSC 52 while keeping
+// generic/unknown unterminated OSC sequences capped at 64 KiB.
+const MAX_OSC52_BUFFER = 2 * 1024 * 1024
+const UNC_PATH_RE = /^[\\/]{2}/
+const SAFE_TITLE_PATH_RE = /^(?:~(?:[\\/]|$)|\/|[a-zA-Z]:[\\/])/
 
 export class OSCProcessor extends SessionMiddleware {
     get cwdReported$ (): Observable<string> { return this.cwdReported }
@@ -29,8 +36,15 @@ export class OSCProcessor extends SessionMiddleware {
             const prefixIndex = data.indexOf(OSCPrefix, startIndex)
 
             if (prefixIndex === -1) {
-                // No more OSC sequences, pass remaining data
-                if (startIndex < data.length) {
+                // If the chunk ends on a bare ESC (0x1b), hold a copied 1-byte
+                // buffer so a split `\x1b` + `]` across packet boundaries still
+                // matches without pinning the parent chunk buffer in memory.
+                if (data[data.length - 1] === 0x1b) {
+                    if (data.length - 1 > startIndex) {
+                        processedData.push(data.subarray(startIndex, data.length - 1))
+                    }
+                    this.buffer = Buffer.from([0x1b])
+                } else if (startIndex < data.length) {
                     processedData.push(data.subarray(startIndex))
                 }
                 break
@@ -55,29 +69,51 @@ export class OSCProcessor extends SessionMiddleware {
             }
 
             if (!foundSuffix) {
-                // No suffix found - buffer the rest and wait for next chunk
-                this.buffer = data.subarray(prefixIndex)
+                // No suffix found - copy the remainder and wait for next chunk,
+                // capped so an unterminated ESC ] cannot grow unboundedly and
+                // wedge terminal output or pin large parent buffers.
+                const remainder = data.subarray(prefixIndex)
+                const isOSC52 = remainder.length >= OSC52Prefix.length
+                    ? remainder.subarray(0, OSC52Prefix.length).equals(OSC52Prefix)
+                    : OSC52Prefix.subarray(0, remainder.length).equals(remainder)
+                const maxBuffer = isOSC52 ? MAX_OSC52_BUFFER : MAX_OSC_BUFFER
+                if (remainder.length > maxBuffer) {
+                    processedData.push(remainder)
+                } else {
+                    this.buffer = Buffer.from(remainder)
+                }
                 break
             }
 
             // Extract OSC string (between prefix and suffix)
+            const fullSequence = data.subarray(prefixIndex, foundSuffix[1] + foundSuffix[0].length)
             const oscString = data.subarray(suffixSearchStart, foundSuffix[1]).toString()
             const [oscCodeString, ...oscParams] = oscString.split(';')
-            const oscCode = parseInt(oscCodeString)
+            const oscCode = /^\d+$/.test(oscCodeString) ? parseInt(oscCodeString, 10) : -1
 
             if (oscCode === 1337) {
                 const paramString = oscParams.join(';')
                 if (paramString.startsWith('CurrentDir=')) {
-                    let reportedCWD = paramString.split('=', 2)[1]
-                    if (reportedCWD.startsWith('~')) {
-                        reportedCWD = os.homedir() + reportedCWD.substring(1)
+                    const reportedCWD = paramString.slice('CurrentDir='.length)
+                    // Reject UNC paths (`\\host\share` / `//host/share`) so
+                    // untrusted output cannot trigger Windows SMB NTLMv2 probes.
+                    // Preserve leading `~`: LocalSession expands it only for
+                    // non-WSL local shells.
+                    if (reportedCWD && !UNC_PATH_RE.test(reportedCWD.trim())) {
+                        this.cwdReported.next(reportedCWD)
                     }
-                    this.cwdReported.next(reportedCWD)
                 } else {
-                    console.debug('Unsupported OSC 1337 parameter:', paramString)
+                    // Forward unrecognized OSC 1337 sequences (e.g. iTerm2 File=
+                    // inline images for @xterm/addon-image) untouched.
+                    processedData.push(fullSequence)
                 }
             } else if (oscCode === 52) {
-                if (oscParams[0] === 'c' || oscParams[0] === '') {
+                // Ignore clipboard read queries (`?`) so remote apps cannot wipe
+                // the clipboard; accept clipboard targets containing `c` (e.g.
+                // `c`, `pc`, `cp`, or empty default used by tmux/neovim).
+                const target = oscParams[0] ?? ''
+                const isClipboardTarget = target === '' || /^[cps0-7]*c[cps0-7]*$/.test(target)
+                if (isClipboardTarget && typeof oscParams[1] === 'string' && oscParams[1] !== '?') {
                     const content = Buffer.from(oscParams[1], 'base64')
                     this.copyRequested.next(content.toString())
                 }
@@ -90,9 +126,9 @@ export class OSCProcessor extends SessionMiddleware {
                 if (cwd) {
                     this.titleCWDReported.next(cwd)
                 }
-                processedData.push(data.subarray(prefixIndex, foundSuffix[1] + foundSuffix[0].length))
+                processedData.push(fullSequence)
             } else {
-                processedData.push(data.subarray(prefixIndex, foundSuffix[1] + foundSuffix[0].length))
+                processedData.push(fullSequence)
             }
 
             // Move past this OSC sequence
@@ -123,25 +159,34 @@ export class OSCProcessor extends SessionMiddleware {
         if (!stripped) {
             return null
         }
-        // `user@host: path` — take everything after the first `: ` that follows
-        // a single `@` host segment (avoid matching `C:` inside Windows paths).
+        // `user@host: path` — require the trailing segment to look like a real
+        // filesystem path (not e.g. `alice@dev: vim main.ts`) and reject UNC paths.
         const hostPath = /^\s*[\w.+-]+@[\w.+-]+\s*:\s*(.+)/.exec(stripped)
         if (hostPath) {
-            return hostPath[1] || null
+            const candidate = hostPath[1].trim()
+            if (candidate && !UNC_PATH_RE.test(candidate) && SAFE_TITLE_PATH_RE.test(candidate)) {
+                return candidate
+            }
+            return null
         }
-        // Bare Unix-style path (leading `/` or `~/`).
-        if (/^(~|~\/|\/)/.test(stripped)) {
+        // Reject UNC paths before matching leading `/`.
+        if (UNC_PATH_RE.test(stripped)) {
+            return null
+        }
+        // Bare Unix-style path (leading `/`, `~`, or `~/`).
+        if (/^(?:~(?:\/|$)|\/)/.test(stripped)) {
             return stripped
         }
         // Git Bash: `MINGW64:/c/...`
         const mingw = /^\s*[\w.+-]+\s*:\s*(\/.*)/.exec(stripped)
-        if (mingw) {
+        if (mingw && !UNC_PATH_RE.test(mingw[1])) {
             return mingw[1] || null
         }
         return null
     }
 
     close (): void {
+        this.buffer = null
         this.cwdReported.complete()
         this.copyRequested.complete()
         this.titleCWDReported.complete()

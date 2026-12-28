@@ -65,6 +65,7 @@ export class TerminalConfigProvider extends ConfigProvider {
             paletteHarmonious: false,
             replaceNewlinesWithSpacesOnPaste: false,
             trimWhitespaceOnPaste: true,
+            osc52: 'prompt',
         },
     }
 
@@ -166,7 +167,7 @@ export class TerminalConfigProvider extends ConfigProvider {
         [Platform.Linux]: {
             terminal: {
                 font: 'Liberation Mono',
-                pasteOnMiddleClick: false, // handled by OS
+                pasteOnMiddleClick: false, // Match Windows default (native primary-selection paste is suppressed)
             },
             hotkeys: {
                 'ctrl-c': ['Ctrl-C'],

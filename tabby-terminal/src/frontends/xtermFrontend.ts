@@ -29,6 +29,13 @@ const MAX_WEBGL_RECOVERY_ATTEMPTS = 3
 // as soon as the user interacts), any clear sequence is user-initiated.
 const CLEAR_SUPPRESSION_TIMEOUT_MS = 3000
 
+// On Linux, Chromium fires a native PRIMARY-selection paste on middle-click
+// (driven by xterm.js's Linux-only `auxclick` handler moving the hidden
+// textarea under the cursor, or directly if the textarea is already under the
+// cursor). Suppress that native paste within this window after any middle
+// mouse button event so Linux matches Windows middle-click semantics.
+const LINUX_MIDDLE_CLICK_PASTE_SUPPRESS_MS = 250
+
 // Fcitx5 applies Chinese punctuation during the browser's default text-input
 // processing. If xterm handles these keys on keydown, it calls preventDefault()
 // before Fcitx5 can emit the converted keypress/input event.
@@ -63,7 +70,7 @@ export class XTermFrontend extends Frontend {
     private resizeHandler: () => void
     private configuredTheme: ITheme = {}
     private copyOnSelect = false
-    private preventNextOnSelectionChangeEvent = false
+    private suppressingSelectionCopy = false
     private search = new SearchAddon()
     /**
      * Listeners registered on the attach host, remembered so detach() can
@@ -83,8 +90,11 @@ export class XTermFrontend extends Frontend {
     private resizeAnimationFrame?: number
     private resizePending = false
     private disposed = false
+    private lastMiddleClickAt = 0
     private flowControl: FlowControl
     private pinnedToBottom = true
+    private userScrollEpoch = 0
+    private rendererInitialized = false
     private pendingRendererRecovery = false
     private rendererRecoveryAttempts = 0
     /** Animation frame id of the scrollbar-drag pin-state loop, if running. */
@@ -174,11 +184,8 @@ export class XTermFrontend extends Frontend {
             this.title.next(title)
         })
         this.xterm.onSelectionChange(() => {
-            if (this.getSelection()) {
-                if (this.copyOnSelect && !this.preventNextOnSelectionChangeEvent) {
-                    this.copySelection()
-                }
-                this.preventNextOnSelectionChangeEvent = false
+            if (this.getSelection() && this.copyOnSelect && !this.suppressingSelectionCopy) {
+                this.copySelection()
             }
         })
         this.xterm.onBell(() => {
@@ -221,7 +228,7 @@ export class XTermFrontend extends Frontend {
             this.hotkeysService.pushKeyEvent(name, event)
 
             let ret = true
-            if (this.hotkeysService.matchActiveHotkey(true) !== null) {
+            if (this.hotkeysService.wasEventMatched(event) || this.hotkeysService.matchActiveHotkey(true) !== null) {
                 event.stopPropagation()
                 event.preventDefault()
                 ret = false
@@ -393,6 +400,7 @@ export class XTermFrontend extends Frontend {
             return
         }
         this.scrollbarDragging = true
+        this.userScrollEpoch++
         const update = () => {
             this.updatePinnedState()
             this.scrollbarDragFrame = requestAnimationFrame(update)
@@ -444,6 +452,36 @@ export class XTermFrontend extends Frontend {
             event.stopPropagation()
         })
 
+        if (this.hostApp.platform === Platform.Linux) {
+            // Suppress Linux's native X11/Wayland PRIMARY-selection middle-click
+            // paste so middle-click obeys `pasteOnMiddleClick` identically to
+            // Windows (and never pastes twice when `pasteOnMiddleClick` is on).
+            this.addHostListener('mousedown', (event: MouseEvent) => {
+                if (event.button === 1) {
+                    this.lastMiddleClickAt = performance.now()
+                }
+            }, { capture: true })
+            this.addHostListener('mouseup', (event: MouseEvent) => {
+                if (event.button === 1) {
+                    this.lastMiddleClickAt = performance.now()
+                }
+            }, { capture: true })
+            this.addHostListener('auxclick', (event: MouseEvent) => {
+                if (event.button === 1) {
+                    this.lastMiddleClickAt = performance.now()
+                    event.preventDefault()
+                    event.stopPropagation()
+                }
+            }, { capture: true })
+            this.addHostListener('paste', (event: ClipboardEvent) => {
+                if (this.lastMiddleClickAt && performance.now() - this.lastMiddleClickAt < LINUX_MIDDLE_CLICK_PASTE_SUPPRESS_MS) {
+                    this.lastMiddleClickAt = 0
+                    event.preventDefault()
+                    event.stopPropagation()
+                }
+            }, { capture: true })
+        }
+
         // While broadcast-forced, a real blur (clicking another terminal)
         // clears xterm's focus state — re-assert it on the next tick, after
         // xterm's own blur handler (registered during open()) ran.
@@ -472,13 +510,9 @@ export class XTermFrontend extends Frontend {
         // Just configure the colors to avoid a flash
         this.configureColors(profile.terminalColorScheme)
 
+        this.rendererInitialized = true
         if (this.enableWebGL) {
             this.attachWebGLAddon()
-            this.platformService.displayMetricsChanged$.pipe(
-                takeUntil(this.destroyed$),
-            ).subscribe(() => {
-                this.webGLAddon?.clearTextureAtlas()
-            })
         } else {
             this.canvasAddon = new CanvasAddon()
             this.xterm.loadAddon(this.canvasAddon)
@@ -486,12 +520,15 @@ export class XTermFrontend extends Frontend {
             // layer, so the semi-transparent selection background tints the
             // selectionForeground text. Swap them so text paints on top.
             this.fixCanvasLayerOrder()
-            this.platformService.displayMetricsChanged$.pipe(
-                takeUntil(this.destroyed$),
-            ).subscribe(() => {
-                this.canvasAddon?.clearTextureAtlas()
-            })
         }
+        // Always subscribe once so a WebGL -> Canvas fallback still clears the
+        // active renderer's texture atlas on DPI/display changes.
+        this.platformService.displayMetricsChanged$.pipe(
+            takeUntil(this.destroyed$),
+        ).subscribe(() => {
+            this.webGLAddon?.clearTextureAtlas()
+            this.canvasAddon?.clearTextureAtlas()
+        })
 
         // Allow an animation frame
         await new Promise(r => setTimeout(r, 100))
@@ -532,10 +569,15 @@ export class XTermFrontend extends Frontend {
         this.addHostListener('wheel', (event: WheelEvent) => {
             // Immediately unpin on scroll-up so that writes arriving before
             // the next animation frame don't yank the viewport back down.
+            this.userScrollEpoch++
             if (event.deltaY < 0) {
                 this.pinnedToBottom = false
             }
-            requestAnimationFrame(() => this.updatePinnedState())
+            requestAnimationFrame(() => {
+                if (!this.disposed) {
+                    this.updatePinnedState()
+                }
+            })
         }, { capture: true, passive: true })
 
         // xterm 6 replaced the native viewport scrollbar with an internal
@@ -573,6 +615,10 @@ export class XTermFrontend extends Frontend {
                     'scroll-to-bottom',
                 ].includes(hk)),
             ).subscribe(hk => {
+                if (this.disposed || !this.element || document.activeElement !== this.xterm.textarea) {
+                    return
+                }
+                this.userScrollEpoch++
                 if ([
                     'scroll-up',
                     'scroll-page-up',
@@ -580,7 +626,11 @@ export class XTermFrontend extends Frontend {
                 ].includes(hk)) {
                     this.pinnedToBottom = false
                 }
-                requestAnimationFrame(() => this.updatePinnedState())
+                requestAnimationFrame(() => {
+                    if (!this.disposed) {
+                        this.updatePinnedState()
+                    }
+                })
             })
 
         this.resizeObserver = new window['ResizeObserver'](() => this.resizeHandler())
@@ -628,6 +678,8 @@ export class XTermFrontend extends Frontend {
             _host.removeEventListener(event, handler as EventListener, opts)
         }
         this.hostListeners = []
+        this.lastMiddleClickAt = 0
+        this.rendererInitialized = false
         this.opened = false
         this.element = undefined
     }
@@ -637,6 +689,7 @@ export class XTermFrontend extends Frontend {
             return
         }
         this.disposed = true
+        this.flowControl.dispose()
         this.disarmClearSuppression()
         if (this.element) {
             this.detach(this.element)
@@ -679,6 +732,9 @@ export class XTermFrontend extends Frontend {
 
     focus (): void {
         setTimeout(() => {
+            if (this.disposed || !this.opened) {
+                return
+            }
             // Don't steal focus from modal dialogs (e.g. the SSH password prompt)
             // or the tab's own overlay inputs - the deferred focus from a window
             // focus event would otherwise land right after the user clicks into one
@@ -776,13 +832,17 @@ export class XTermFrontend extends Frontend {
         // that scrolled the viewport away from the bottom during the write must
         // not be undone by a stale wasPinned=true.
         const wasPinned = this.pinnedToBottom
+        const scrollEpochBefore = this.userScrollEpoch
         const savedViewportY = this.xterm.buffer.active.viewportY
         await this.flowControl.write(data)
+        if (this.disposed) {
+            return
+        }
         const nowPinned = this.pinnedToBottom
         const b = this.xterm.buffer.active
         if (nowPinned) {
             this.xtermCore._scrollToBottom()
-        } else if (!wasPinned) {
+        } else if (!wasPinned && this.userScrollEpoch === scrollEpochBefore) {
             const targetY = Math.min(savedViewportY, b.baseY)
             if (b.viewportY !== targetY) {
                 this.xterm.scrollToLine(targetY)
@@ -800,10 +860,34 @@ export class XTermFrontend extends Frontend {
     }
 
     resetTerminalModes (): void {
-        // Disable mouse tracking modes (normal, button-event, any-event)
-        // and SGR extended mouse mode to prevent stale mouse tracking
-        // from leaking escape sequences as text after session reconnection
-        this.xterm.write('\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1006l')
+        // Exit alternate screen, restore cursor visibility, disable focus
+        // reporting, reset application cursor/keypad, insert mode, auto-wrap,
+        // reverse wraparound, and SGR attributes so a dead TUI cannot leave
+        // the terminal stranded after reconnection.
+        let seq = '\x1b[?1049l\x1b[?25h\x1b[?1004l\x1b[?1l\x1b[?66l\x1b[4l\x1b[?7h\x1b[?45l\x1b[0m'
+        // Only reset DECSTBM (`\x1b[r`) / DECOM (`\x1b[?6l`) when active, as
+        // both unconditionally home the cursor to (1, 1) in xterm.js. Preserve
+        // the normal buffer's cursor position whenever we emit either reset.
+        const normalBuf = (this.xterm as any)._core?._bufferService?.normal ?? (this.xterm as any)._core?.buffer
+        const hasScrollRegion = typeof normalBuf?.scrollTop === 'number' && typeof normalBuf?.scrollBottom === 'number'
+            && (normalBuf.scrollTop !== 0 || normalBuf.scrollBottom !== this.xterm.rows - 1)
+        const hasOriginMode = !!this.xterm.modes.originMode
+        if (hasScrollRegion || hasOriginMode) {
+            const row = Math.max(1, Math.min(this.xterm.rows, this.xterm.buffer.normal.cursorY + 1))
+            const col = Math.max(1, Math.min(this.xterm.cols, this.xterm.buffer.normal.cursorX + 1))
+            if (hasScrollRegion) {
+                seq += '\x1b[r'
+            }
+            if (hasOriginMode) {
+                seq += '\x1b[?6l'
+            }
+            seq += `\x1b[${row};${col}H`
+        }
+        this.xterm.write(seq)
+        // Disable mouse tracking modes (X10, normal, button-event, any-event)
+        // and SGR/URXVT extended mouse encodings to prevent stale mouse tracking
+        // from leaking escape sequences as text after session reconnection.
+        this.xterm.write('\x1b[?9l\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1006l\x1b[?1015l')
         // Disable bracketed paste mode
         this.xterm.write('\x1b[?2004l')
     }
@@ -821,16 +905,19 @@ export class XTermFrontend extends Frontend {
     }
 
     scrollToTop (): void {
+        this.userScrollEpoch++
         this.pinnedToBottom = false
         this.xterm.scrollToTop()
     }
 
     scrollPages (pages: number): void {
+        this.userScrollEpoch++
         this.xterm.scrollPages(pages)
         this.updatePinnedState()
     }
 
     scrollLines (amount: number): void {
+        this.userScrollEpoch++
         this.xterm.scrollLines(amount)
         this.updatePinnedState()
     }
@@ -890,6 +977,9 @@ export class XTermFrontend extends Frontend {
         const config = this.configService.store
 
         setImmediate(() => {
+            if (this.disposed || !this.opened) {
+                return
+            }
             if (this.xterm.cols && this.xterm.rows && this.xtermCore._charSizeService) {
                 this.xtermCore._charSizeService.measure()
                 this.xtermCore._renderService.handleResize(this.xterm.cols, this.xterm.rows)
@@ -985,21 +1075,29 @@ export class XTermFrontend extends Frontend {
     }
 
     findNext (term: string, searchOptions?: SearchOptions): SearchState {
-        if (this.copyOnSelect) {
-            this.preventNextOnSelectionChangeEvent = true
+        let result = false
+        this.userScrollEpoch++
+        this.suppressingSelectionCopy = this.copyOnSelect
+        try {
+            this.prepareSearchAnchor('next')
+            result = this.search.findNext(term, this.getSearchOptions(searchOptions))
+        } finally {
+            this.suppressingSelectionCopy = false
         }
-        this.prepareSearchAnchor('next')
-        const result = this.search.findNext(term, this.getSearchOptions(searchOptions))
         this.updatePinnedState()
         return this.wrapSearchResult(result)
     }
 
     findPrevious (term: string, searchOptions?: SearchOptions): SearchState {
-        if (this.copyOnSelect) {
-            this.preventNextOnSelectionChangeEvent = true
+        let result = false
+        this.userScrollEpoch++
+        this.suppressingSelectionCopy = this.copyOnSelect
+        try {
+            this.prepareSearchAnchor('previous')
+            result = this.search.findPrevious(term, this.getSearchOptions(searchOptions))
+        } finally {
+            this.suppressingSelectionCopy = false
         }
-        this.prepareSearchAnchor('previous')
-        const result = this.search.findPrevious(term, this.getSearchOptions(searchOptions))
         this.updatePinnedState()
         return this.wrapSearchResult(result)
     }
@@ -1078,6 +1176,8 @@ export class XTermFrontend extends Frontend {
             wraparound: this.xterm.modes.wraparoundMode,
             reverseWraparound: this.xterm.modes.reverseWraparoundMode,
             cursorHidden: core?.coreService?.isCursorHidden ?? false,
+            cursorX: this.xterm.buffer.active.cursorX,
+            cursorY: this.xterm.buffer.active.cursorY,
             ...typeof scrollTop === 'number' && typeof scrollBottom === 'number'
                 && (scrollTop !== 0 || scrollBottom !== this.xterm.rows - 1)
                 ? { scrollRegion: [scrollTop, scrollBottom] as [number, number] }
@@ -1176,7 +1276,21 @@ export class XTermFrontend extends Frontend {
             seq += `\x1b[${m.scrollRegion[0] + 1};${m.scrollRegion[1] + 1}r`
         }
         if (seq) {
-            this.xterm.write(seq)
+            // VT100 DECSTBM (scrollRegion) and DECOM (originMode) home the
+            // cursor to (1,1). Restore explicit cursor coordinates via CUP
+            // rather than DECSC/DECRC (\x1b7/\x1b8), which would undo DECOM /
+            // DECAWM and clobber the application's own saved cursor slot.
+            if (Boolean(m.scrollRegion) || m.originMode) {
+                const buf = this.xterm.buffer.active
+                const rawY = m.cursorY ?? buf.cursorY
+                // Under DECOM (originMode), CUP coordinates are relative to
+                // scrollTop while xterm's buffer.cursorY is absolute.
+                const row = (m.originMode && m.scrollRegion ? Math.max(0, rawY - m.scrollRegion[0]) : rawY) + 1
+                const col = (m.cursorX ?? buf.cursorX) + 1
+                this.xterm.write(`${seq}\x1b[${row};${col}H`)
+            } else {
+                this.xterm.write(seq)
+            }
         }
     }
 
@@ -1202,6 +1316,9 @@ export class XTermFrontend extends Frontend {
      * hidden, and flushes any GPU context recovery deferred until now.
      */
     reactivate (): void {
+        if (this.disposed || !this.rendererInitialized) {
+            return
+        }
         // An app- or window-level GPU reset can blank the canvas without firing
         // xterm's per-canvas contextlost event, so pendingRendererRecovery stays
         // unset. Treat a WebGL frontend that has lost its addon as needing
@@ -1220,12 +1337,32 @@ export class XTermFrontend extends Frontend {
     }
 
     private attachWebGLAddon (): void {
-        const addon = new WebglAddon()
-        // xterm fires this when the GPU drops the canvas context (driver reset,
-        // backgrounded app, too many live contexts).
-        addon.onContextLoss(() => this.onWebGLContextLoss())
-        this.xterm.loadAddon(addon)
-        this.webGLAddon = addon
+        if (this.webGLAddon) {
+            disposeWebglAddon(this.webGLAddon)
+            this.webGLAddon = undefined
+        }
+        try {
+            const addon = new WebglAddon()
+            // xterm fires this when the GPU drops the canvas context (driver reset,
+            // backgrounded app, too many live contexts).
+            addon.onContextLoss(() => this.onWebGLContextLoss())
+            this.xterm.loadAddon(addon)
+            this.webGLAddon = addon
+        } catch (err) {
+            console.warn('WebGL renderer unavailable, falling back to Canvas/DOM renderer:', err)
+            this.webGLAddon = undefined
+            this.enableWebGL = false
+            if (!this.canvasAddon) {
+                try {
+                    this.canvasAddon = new CanvasAddon()
+                    this.xterm.loadAddon(this.canvasAddon)
+                    this.fixCanvasLayerOrder()
+                } catch (canvasErr) {
+                    console.warn('Canvas renderer fallback unavailable, using DOM renderer:', canvasErr)
+                    this.canvasAddon = undefined
+                }
+            }
+        }
     }
 
     private onWebGLContextLoss (): void {

@@ -171,6 +171,42 @@ div.mt-4
             (ngModelChange)='config.save()',
         )
 
+    .form-line
+        .header
+            .title(translate) OSC 52 clipboard write
+            .description(translate) Allow terminal applications to write to the system clipboard via OSC 52
+        .btn-group
+            input.btn-check(
+                type='radio',
+                name='osc52',
+                [(ngModel)]='config.store.terminal.osc52',
+                (ngModelChange)='config.save()',
+                id='osc52Off',
+                [value]='"off"'
+            )
+            label.btn.btn-secondary(for='osc52Off')
+                span(translate) Off
+            input.btn-check(
+                type='radio',
+                name='osc52',
+                [(ngModel)]='config.store.terminal.osc52',
+                (ngModelChange)='config.save()',
+                id='osc52Prompt',
+                [value]='"prompt"'
+            )
+            label.btn.btn-secondary(for='osc52Prompt')
+                span(translate) Prompt
+            input.btn-check(
+                type='radio',
+                name='osc52',
+                [(ngModel)]='config.store.terminal.osc52',
+                (ngModelChange)='config.save()',
+                id='osc52On',
+                [value]='"on"'
+            )
+            label.btn.btn-secondary(for='osc52On')
+                span(translate) On
+
 div.mt-4
     h3(translate) Sound
 

@@ -207,6 +207,7 @@ export class BaseTerminalTabComponent<P extends BaseTerminalProfile> extends Ses
     private bellPlayer: HTMLAudioElement
     private termContainerSubscriptions = new SubscriptionContainer()
     private sessionHandlers = new SubscriptionContainer()
+    private attachedDecorators: TerminalDecorator[] = []
     private spinner = new TerminalSpinner({
         canWrite: () => !!this.frontend,
         write: x => this.writeRaw(x),
@@ -214,6 +215,7 @@ export class BaseTerminalTabComponent<P extends BaseTerminalProfile> extends Ses
     })
 
     private frontendWriteLock = Promise.resolve()
+    private osc52PromptOpen = false
 
     get input$ (): Observable<Buffer> {
         if (!this.frontend) {
@@ -429,6 +431,7 @@ export class BaseTerminalTabComponent<P extends BaseTerminalProfile> extends Ses
             this.config.enabledServices(this.decorators).forEach(decorator => {
                 try {
                     decorator.attach(this)
+                    this.attachedDecorators.push(decorator)
                 } catch (e) {
                     this.logger.warn('Decorator attach() throws', e)
                 }
@@ -455,13 +458,27 @@ export class BaseTerminalTabComponent<P extends BaseTerminalProfile> extends Ses
         })
 
         setImmediate(async () => {
+            // eslint-disable-next-line @typescript-eslint/no-unnecessary-condition
+            if (this.isTerminating || !this.content?.nativeElement) {
+                return
+            }
             if (this.hasFocus) {
                 await this.frontend?.attach(this.content.nativeElement, this.profile)
-                this.frontend?.configure(this.profile)
+                // eslint-disable-next-line @typescript-eslint/no-unnecessary-condition
+                if (!this.isTerminating) {
+                    this.frontend?.configure(this.profile)
+                }
             } else {
                 this.focused$.pipe(first()).subscribe(async () => {
+                    // eslint-disable-next-line @typescript-eslint/no-unnecessary-condition
+                    if (this.isTerminating || !this.content?.nativeElement) {
+                        return
+                    }
                     await this.frontend?.attach(this.content.nativeElement, this.profile)
-                    this.frontend?.configure(this.profile)
+                    // eslint-disable-next-line @typescript-eslint/no-unnecessary-condition
+                    if (!this.isTerminating) {
+                        this.frontend?.configure(this.profile)
+                    }
                 }, () => undefined)
             }
         })
@@ -646,6 +663,12 @@ export class BaseTerminalTabComponent<P extends BaseTerminalProfile> extends Ses
         if (this.receivingBroadcast) {
             return
         }
+        // Focus-reporting escapes belong only to the pane that actually gained
+        // or lost focus; broadcasting them would inject raw CSI I/O into peers
+        // that never enabled DECSET 1004.
+        if (data.equals(OSC_FOCUS_IN) || data.equals(OSC_FOCUS_OUT)) {
+            return
+        }
         if (!(this.parent instanceof WorkspaceComponent)) {
             return
         }
@@ -679,9 +702,10 @@ export class BaseTerminalTabComponent<P extends BaseTerminalProfile> extends Ses
         if (!this.frontend) {
             await this.frontendReady$.toPromise().catch(() => undefined)
         }
-        this.frontendWriteLock = this.frontendWriteLock.then(() =>
-            this.withSpinnerPaused(() => this.writeRaw(data)))
-        await this.frontendWriteLock.catch(() => undefined)
+        this.frontendWriteLock = this.frontendWriteLock
+            .then(() => this.withSpinnerPaused(() => this.writeRaw(data)))
+            .catch(() => undefined)
+        await this.frontendWriteLock
     }
 
     protected async writeRaw (data: string): Promise<void> {
@@ -738,6 +762,14 @@ export class BaseTerminalTabComponent<P extends BaseTerminalProfile> extends Ses
         }
 
         if (this.config.store.terminal.bracketedPaste && this.frontend?.supportsBracketedPaste()) {
+            // Iteratively strip bracketed-paste end/start markers (including
+            // leading-zero CSI variants like `\x1b[0201~`) so nested sequences
+            // cannot recombine into a fresh escape sequence after a single pass.
+            const pasteMarkerRe = /(?:\x1b\[|\x9b)0*20[01]~/g
+            while (pasteMarkerRe.test(data)) {
+                data = data.replace(pasteMarkerRe, '')
+                pasteMarkerRe.lastIndex = 0
+            }
             data = `\x1b[200~${data}\x1b[201~`
         }
         if (this.frontend instanceof XTermFrontend) {
@@ -794,7 +826,7 @@ export class BaseTerminalTabComponent<P extends BaseTerminalProfile> extends Ses
      * touches the session so the teardown storm can't race the ConPTY teardown
      * (which on Windows waits up to ~2s for the shell to exit before killing).
      */
-    private isTerminating = false
+    protected isTerminating = false
     private delayedResizeTimer: ReturnType<typeof setTimeout>|null = null
 
     async destroy (): Promise<void> {
@@ -802,6 +834,7 @@ export class BaseTerminalTabComponent<P extends BaseTerminalProfile> extends Ses
             return
         }
         this.isTerminating = true
+        this.clearToolbarRevealTimeout()
 
         // Cut every resize/write feed reaching the session FIRST, before the
         // ConPTY graceful-exit window starts: the pane-detach layout storm and
@@ -814,6 +847,18 @@ export class BaseTerminalTabComponent<P extends BaseTerminalProfile> extends Ses
         this.detachTermContainerHandlers()
         this.setSession(null)
 
+        // Detach every decorator that was attached (even if disabled later in
+        // settings) BEFORE destroying the frontend so decorators can cleanly
+        // release frontend-bound addons/listeners.
+        for (const decorator of this.attachedDecorators) {
+            try {
+                decorator.detach(this)
+            } catch (e) {
+                this.logger.warn('Decorator detach() throws', e)
+            }
+        }
+        this.attachedDecorators = []
+
         if (this.frontend && this.content?.nativeElement) {
             this.frontend.detach(this.content.nativeElement)
         }
@@ -821,19 +866,13 @@ export class BaseTerminalTabComponent<P extends BaseTerminalProfile> extends Ses
         this.frontend = undefined
         // A rejected transfer can discard this tab before its first view pass.
         this.content?.nativeElement.remove()
-        this.config.enabledServices(this.decorators).forEach(decorator => {
-            try {
-                decorator.detach(this)
-            } catch (e) {
-                this.logger.warn('Decorator attach() throws', e)
-            }
-        })
         this.output.complete()
         this.binaryOutput.complete()
         this.frontendReady.complete()
+        this.sessionChanged.complete()
 
         super.destroy()
-        if (session?.open) {
+        if (session) {
             await session.destroy()
         }
     }
@@ -985,6 +1024,8 @@ export class BaseTerminalTabComponent<P extends BaseTerminalProfile> extends Ses
             throw new Error('Session not set')
         }
 
+        this.session.setWriteBarrier(() => this.frontendWriteLock)
+
         this.attachSessionHandler(this.session.output$, data => {
             if (this.enablePassthrough) {
                 this.output.next(data)
@@ -1007,9 +1048,44 @@ export class BaseTerminalTabComponent<P extends BaseTerminalProfile> extends Ses
         })
 
         this.attachSessionHandler(this.session.oscProcessor.copyRequested$, content => {
-            this.platform.setClipboard({ text: content })
-            this.notifications.notice(this.translate.instant('Copied'))
+            void this.handleOSC52Copy(content)
         })
+    }
+
+    private async handleOSC52Copy (content: string): Promise<void> {
+        const mode: string = this.config.store.terminal.osc52 ?? 'prompt'
+        if (mode === 'off') {
+            return
+        }
+        if (mode === 'prompt') {
+            if (this.osc52PromptOpen) {
+                return
+            }
+            this.osc52PromptOpen = true
+            try {
+                const preview = content.length > 500
+                    ? `${content.slice(0, 500)}… (${content.length} chars)`
+                    : content
+                const result = await this.platform.showMessageBox({
+                    type: 'warning',
+                    message: this.translate.instant('Allow terminal application to copy to clipboard?'),
+                    detail: preview,
+                    buttons: [
+                        this.translate.instant('Copy'),
+                        this.translate.instant('Cancel'),
+                    ],
+                    defaultId: 1,
+                    cancelId: 1,
+                })
+                if (result.response !== 0 || this.isTerminating) {
+                    return
+                }
+            } finally {
+                this.osc52PromptOpen = false
+            }
+        }
+        this.platform.setClipboard({ text: content })
+        this.notifications.notice(this.translate.instant('Copied'))
     }
 
     /**
@@ -1039,6 +1115,7 @@ export class BaseTerminalTabComponent<P extends BaseTerminalProfile> extends Ses
     }
 
     protected detachSessionHandlers (): void {
+        this.session?.setWriteBarrier(null)
         this.sessionHandlers.cancelAll()
     }
 

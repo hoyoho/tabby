@@ -27,6 +27,8 @@ export abstract class BaseSession {
     private initialDataBufferTruncated = false
     private initialDataBufferReleased = false
     private destroyGuard = false
+    private writeBarrier: (() => Promise<void>)|null = null
+    private ackBarriers = new Set<() => Promise<void>>()
 
     get output$ (): Observable<string> { return this.output }
     get binaryOutput$ (): Observable<Buffer> { return this.binaryOutput }
@@ -81,6 +83,47 @@ export abstract class BaseSession {
         return Promise.resolve()
     }
 
+    /**
+     * Registers a barrier returning a promise that resolves once the frontend
+     * has finished digesting currently queued writes (see FlowControl).
+     * Subclasses pass their IPC ack callback to [[deferAck]] so main-process
+     * DataQueue backpressure tracks actual xterm consumption.
+     */
+    setWriteBarrier (barrier: (() => Promise<void>)|null): void {
+        this.writeBarrier = barrier
+    }
+
+    /**
+     * Registers an additional backpressure barrier (e.g. ZMODEM disk-write
+     * buffering) that delays IPC ACKs independently of the terminal frontend.
+     * Returns a disposer function.
+     */
+    registerAckBarrier (barrier: () => Promise<void>): () => void {
+        this.ackBarriers.add(barrier)
+        return () => {
+            this.ackBarriers.delete(barrier)
+        }
+    }
+
+    protected deferAck (ack: () => void): void {
+        const waits: Promise<void>[] = []
+        if (this.initialDataBufferReleased && this.writeBarrier) {
+            waits.push(this.writeBarrier())
+        }
+        for (const barrier of this.ackBarriers) {
+            waits.push(barrier())
+        }
+        if (!waits.length) {
+            ack()
+            return
+        }
+        if (waits.length === 1) {
+            void waits[0].then(ack, ack)
+            return
+        }
+        void Promise.all(waits).then(() => ack(), () => ack())
+    }
+
     protected emitOutput (data: Buffer): void {
         this.middleware.feedFromSession(data)
     }
@@ -95,6 +138,11 @@ export abstract class BaseSession {
 
     /** The previous session already passed these bytes through its middleware. */
     protected restoreInitialDataBuffer (data: Buffer): void {
+        if (this.initialDataBufferReleased) {
+            this.output.next(data.toString())
+            this.binaryOutput.next(data)
+            return
+        }
         this.initialDataBuffer.unshift(data)
         this.initialDataBufferLength += data.length
     }

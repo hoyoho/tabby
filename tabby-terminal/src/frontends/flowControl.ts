@@ -8,6 +8,7 @@ import { Terminal } from '@xterm/xterm'
  */
 export class FlowControl {
     private blocked = false
+    private disposed = false
     private blocked$ = new BehaviorSubject<boolean>(false)
     private pendingCallbacks = 0
     private lowWatermark = 5
@@ -18,8 +19,15 @@ export class FlowControl {
     constructor (private xterm: Terminal) { }
 
     async write (data: string): Promise<void> {
+        if (this.disposed) {
+            return
+        }
         if (this.blocked) {
             await firstValueFrom(this.blocked$.pipe(filter(x => !x)))
+        }
+        // eslint-disable-next-line @typescript-eslint/no-unnecessary-condition
+        if (this.disposed) {
+            return
         }
         this.bytesWritten += data.length
         if (this.bytesWritten > this.bytesThreshold) {
@@ -30,6 +38,9 @@ export class FlowControl {
                 this.blocked$.next(true)
             }
             this.xterm.write(data, () => {
+                if (this.disposed) {
+                    return
+                }
                 this.pendingCallbacks--
                 if (this.blocked && this.pendingCallbacks < this.lowWatermark) {
                     this.blocked = false
@@ -39,5 +50,15 @@ export class FlowControl {
         } else {
             this.xterm.write(data)
         }
+    }
+
+    dispose (): void {
+        if (this.disposed) {
+            return
+        }
+        this.disposed = true
+        this.blocked = false
+        this.blocked$.next(false)
+        this.blocked$.complete()
     }
 }

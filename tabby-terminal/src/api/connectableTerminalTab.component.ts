@@ -9,6 +9,11 @@ import { BaseTerminalTabComponent } from './baseTerminalTab.component'
 import { GetRecoveryTokenOptions, ProfilesService, RecoveryToken } from 'tabby-core'
 
 
+const AUTO_RECONNECT_BASE_MS = 1000
+const AUTO_RECONNECT_MAX_MS = 30000
+const AUTO_RECONNECT_MAX_ATTEMPTS = 10
+const AUTO_RECONNECT_STABLE_MS = 5000
+
 /**
  * A class to base your custom connectable terminal tabs on
  */
@@ -19,6 +24,9 @@ export abstract class ConnectableTerminalTabComponent<P extends ConnectableTermi
     protected isDisconnectedByHand = false
     /** Prevents overlapping reconnect attempts (hotkey + keypress prompt). */
     private reconnecting = false
+    private autoReconnectTimer: ReturnType<typeof setTimeout>|null = null
+    private stableConnectionTimer: ReturnType<typeof setTimeout>|null = null
+    private autoReconnectAttempts = 0
     // hasRestoredState is declared on BaseTerminalTabComponent and set in
     // its onFrontendReady() when a saved state was restored.
 
@@ -50,13 +58,33 @@ export abstract class ConnectableTerminalTabComponent<P extends ConnectableTermi
     }
 
     protected onFrontendReady (): void {
+        this.reconnecting = true
         this.initializeSession()
-            .then(() => this.clearServiceMessagesOnConnect())
-            .catch(e => this.logger.error('Session initialization failed', e))
+            .then(() => {
+                if (this.isTerminating) {
+                    const leaked = this.session
+                    this.setSession(null)
+                    void leaked?.destroy()
+                    return
+                }
+                this.clearServiceMessagesOnConnect()
+                if (this.session?.open) {
+                    this.armStableConnectionReset()
+                }
+            })
+            .catch(e => {
+                this.logger.error('Session initialization failed', e)
+                if (this.isTerminating) {
+                    const leaked = this.session
+                    this.setSession(null)
+                    void leaked?.destroy()
+                }
+            })
             .finally(() => {
+                this.reconnecting = false
                 // A failed initial connect never emits a session destroy event,
                 // so offer the keypress prompt here as well.
-                if (this.frontend && !this.session?.open) {
+                if (!this.isTerminating && this.frontend && !this.session?.open) {
                     this.offerReconnection()
                 }
             })
@@ -77,15 +105,60 @@ export abstract class ConnectableTerminalTabComponent<P extends ConnectableTermi
     */
     protected onSessionDestroyed (): void {
         super.onSessionDestroyed()
+        this.clearStableConnectionTimer()
 
-        if (this.frontend) {
+        if (!this.isTerminating && this.frontend && this.frontendIsReady) {
             this.frontend.resetTerminalModes()
-            if (this.profile.behaviorOnSessionEnd === 'reconnect' && !this.isDisconnectedByHand) {
-                this.reconnect()
-            } else if ((this.profile.behaviorOnSessionEnd === 'keep' || !this.shouldTabBeDestroyedOnSessionClose()) && !this.reconnecting) {
-                this.offerReconnection()
+            if (!this.reconnecting) {
+                if (this.profile.behaviorOnSessionEnd === 'reconnect' && !this.isDisconnectedByHand) {
+                    this.scheduleAutoReconnect()
+                } else if (this.profile.behaviorOnSessionEnd === 'keep' || !this.shouldTabBeDestroyedOnSessionClose()) {
+                    this.offerReconnection()
+                }
             }
         }
+    }
+
+    private cancelAutoReconnect (): void {
+        if (this.autoReconnectTimer) {
+            clearTimeout(this.autoReconnectTimer)
+            this.autoReconnectTimer = null
+        }
+    }
+
+    private clearStableConnectionTimer (): void {
+        if (this.stableConnectionTimer) {
+            clearTimeout(this.stableConnectionTimer)
+            this.stableConnectionTimer = null
+        }
+    }
+
+    private armStableConnectionReset (): void {
+        this.clearStableConnectionTimer()
+        this.stableConnectionTimer = setTimeout(() => {
+            this.stableConnectionTimer = null
+            if (!this.isTerminating && this.session?.open) {
+                this.autoReconnectAttempts = 0
+            }
+        }, AUTO_RECONNECT_STABLE_MS)
+    }
+
+    private scheduleAutoReconnect (): void {
+        if (this.isTerminating || this.autoReconnectTimer) {
+            return
+        }
+        if (this.autoReconnectAttempts >= AUTO_RECONNECT_MAX_ATTEMPTS) {
+            this.offerReconnection()
+            return
+        }
+        const delay = Math.min(AUTO_RECONNECT_BASE_MS * Math.pow(2, this.autoReconnectAttempts), AUTO_RECONNECT_MAX_MS)
+        this.autoReconnectAttempts++
+        this.autoReconnectTimer = setTimeout(() => {
+            this.autoReconnectTimer = null
+            if (!this.isTerminating && !this.isDisconnectedByHand && !this.reconnecting && !this.session?.open) {
+                void this.reconnect(true)
+            }
+        }, delay)
     }
 
     /**
@@ -93,11 +166,11 @@ export abstract class ConnectableTerminalTabComponent<P extends ConnectableTermi
     * Set reconnectOffered to true
     */
     offerReconnection (): void {
-        if (!this.reconnectOffered) {
+        if (!this.reconnectOffered && this.frontend && !this.isTerminating) {
             this.reconnectOffered = true
             this.write(this.translate.instant(_('Press any key to reconnect')) + '\r\n')
             this.input$.pipe(first()).subscribe(() => {
-                if (!this.session?.open && this.reconnectOffered) {
+                if (!this.isTerminating && !this.session?.open && this.reconnectOffered) {
                     this.reconnect()
                 }
             }, () => undefined)
@@ -134,17 +207,34 @@ export abstract class ConnectableTerminalTabComponent<P extends ConnectableTermi
 
     async disconnect (): Promise<void> {
         this.isDisconnectedByHand = true
+        this.cancelAutoReconnect()
+        this.clearStableConnectionTimer()
+        this.autoReconnectAttempts = 0
         await this.session?.destroy()
     }
 
-    async reconnect (): Promise<void> {
-        if (this.reconnecting) {
+    override async destroy (): Promise<void> {
+        this.cancelAutoReconnect()
+        this.clearStableConnectionTimer()
+        await super.destroy()
+    }
+
+    async reconnect (isAutoReconnect = false): Promise<void> {
+        if (this.reconnecting || this.isTerminating) {
             return
+        }
+        this.cancelAutoReconnect()
+        if (!isAutoReconnect) {
+            this.autoReconnectAttempts = 0
         }
         this.reconnecting = true
         this.reconnectOffered = false
         try {
-            this.session?.destroy()
+            await this.session?.destroy()
+            // eslint-disable-next-line @typescript-eslint/no-unnecessary-condition
+            if (this.isTerminating) {
+                return
+            }
             this.frontend?.resetTerminalModes()
             this.profile = this.injector.get(ProfilesService).refreshConfigProxyForProfile(this.profile)
             try {
@@ -152,11 +242,23 @@ export abstract class ConnectableTerminalTabComponent<P extends ConnectableTermi
             } catch (e) {
                 this.logger.error('Reconnect failed', e)
             }
+            // eslint-disable-next-line @typescript-eslint/no-unnecessary-condition
+            if (this.isTerminating) {
+                const leaked = this.session
+                this.setSession(null)
+                await leaked?.destroy()
+                return
+            }
             this.clearServiceMessagesOnConnect()
             this.session?.releaseInitialDataBuffer()
-            // A failed reconnect leaves no live session. Restore the keypress
-            // prompt instead of stranding the tab on the error output.
-            if (!this.session?.open) {
+            if (this.session?.open) {
+                this.cancelAutoReconnect()
+                this.armStableConnectionReset()
+            } else if (isAutoReconnect && this.profile.behaviorOnSessionEnd === 'reconnect' && !this.isDisconnectedByHand) {
+                this.scheduleAutoReconnect()
+            } else {
+                // A failed reconnect leaves no live session. Restore the keypress
+                // prompt instead of stranding the tab on the error output.
                 this.offerReconnection()
             }
         } finally {

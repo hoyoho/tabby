@@ -17,7 +17,8 @@ export function normalizePastedText (text: string, options: PasteNormalizationOp
         data = data.replace(/[\r\n]+/g, ' ')
     }
 
-    if (options.trimWhitespaceOnPaste && data.indexOf('\n') === data.length - 1) {
+    const firstBreak = /[\r\n]/.exec(data)
+    if (options.trimWhitespaceOnPaste && firstBreak && firstBreak.index === data.length - 1) {
         // Ends with a newline and has no other line breaks.
         data = data.substring(0, data.length - 1)
     }

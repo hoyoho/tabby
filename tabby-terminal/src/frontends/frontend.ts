@@ -44,6 +44,9 @@ export interface TerminalModeSnapshot {
     wraparound: boolean
     reverseWraparound: boolean
     cursorHidden: boolean
+    /** 0-based cursor coordinates captured alongside the serialized buffer. */
+    cursorX?: number
+    cursorY?: number
     /** 0-based top/bottom margins; absent when default or unreadable. */
     scrollRegion?: [number, number]
 }
