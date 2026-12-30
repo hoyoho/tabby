@@ -129,7 +129,7 @@ export class ElectronHostAppService extends HostAppService {
             this.electron.app.relaunch({ execPath: process.env.PORTABLE_EXECUTABLE_FILE })
         } else {
             const args: string[] = []
-            if (this.platform === Platform.Linux && process.argv.includes('--no-sandbox')) {
+            if (this.platform === Platform.Linux) {
                 args.push('--no-sandbox')
             }
             this.electron.app.relaunch({ args })

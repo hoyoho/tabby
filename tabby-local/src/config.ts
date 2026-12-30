@@ -9,11 +9,15 @@ export class TerminalConfigProvider extends ConfigProvider {
             useBundledConPTY: true,
             /**
              * Local PTY host process model:
-             * - 'shared'      one helper process for all local sessions (lowest memory)
-             * - 'per-session' one helper process per session (a native crash/hang
-             *                 only takes down that session, at ~50 MB per session)
+             * - 'in-process'  hosted directly in the main process (default on
+             *                 Linux/macOS so Chromium utilityProcess never sets
+             *                 PR_SET_NO_NEW_PRIVS on local shells)
+             * - 'shared'      one utility helper process for all local sessions
+             * - 'per-session' one utility helper process per session (default on
+             *                 Windows so a native ConPTY crash/hang only takes
+             *                 down that session, at ~50 MB per session)
              */
-            ptyHostMode: 'shared',
+            ptyHostMode: 'in-process',
             environment: {},
             setComSpec: false,
             windowsRefreshEnvironment: true,

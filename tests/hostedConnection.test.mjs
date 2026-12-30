@@ -1856,3 +1856,172 @@ test('SSHSession.destroy rejects pending start() and removes IPC listeners immed
     assert.equal(ipcRenderer.listenerCount('ssh:ssh-conn-1:destroyed'), 0)
     assert.deepEqual(sent, [['ssh:kill', 'ssh-conn-1']])
 })
+
+test('PTYHostRuntime handles spawn, paused transfer drain order, kill, and spawn errors', async () => {
+    const { DataQueue } = loadModule('../app/lib/dataQueue.ts', {})
+    const { observePTYPid } = loadModule('../app/lib/ptyPid.ts', {})
+    const { UTF8Splitter } = loadModule('../tabby-core/src/utfSplitter.ts', {})
+    const { PTYHostRuntime } = loadModule('../app/lib/ptyHostRuntime.ts', {
+        './dataQueue': { DataQueue },
+        './ptyPid': { observePTYPid },
+        '../../tabby-core/src/utfSplitter': { UTF8Splitter },
+    })
+
+    const emitted = []
+    const spawned = []
+    const runtime = new PTYHostRuntime(
+        msg => emitted.push(msg),
+        (file, args) => {
+            if (file === 'fail-shell') {
+                throw new Error('ENOENT')
+            }
+            const pty = Object.assign(new EventEmitter(), {
+                pid: 4321,
+                _writable: true,
+                writes: [],
+                resizes: [],
+                kills: [],
+                paused: 0,
+                resumed: 0,
+                onData (cb) { this._onData = cb },
+                onExit (cb) { this._onExit = cb },
+                write (d) { this.writes.push(Buffer.from(d).toString('utf8')) },
+                resize (c, r) { this.resizes.push([c, r]) },
+                pause () { this.paused++ },
+                resume () { this.resumed++ },
+                kill (sig) { this.kills.push(sig ?? 'default') },
+            })
+            spawned.push({ file, args, pty })
+            return pty
+        },
+    )
+
+    runtime.handleCommand({ t: 'spawn', id: 'p-err', args: ['fail-shell', [], {}] })
+    assert.deepEqual(emitted.shift(), { t: 'error', id: 'p-err', message: 'ENOENT' })
+
+    runtime.handleCommand({ t: 'spawn', id: 'p-1', args: ['/bin/bash', [], {}] })
+    assert.equal(spawned.length, 1)
+    assert.deepEqual(emitted.shift(), { t: 'spawned', id: 'p-1', pid: 4321 })
+
+    const mockPty = spawned[0].pty
+    runtime.handleCommand({ t: 'write', id: 'p-1', data: Buffer.from('sudo id\n') })
+    runtime.handleCommand({ t: 'resize', id: 'p-1', cols: 120, rows: 40 })
+    assert.deepEqual(mockPty.writes, ['sudo id\n'])
+    assert.deepEqual(mockPty.resizes, [[120, 40]])
+
+    // Pause delivery during cross-window transfer, emit data + close, and
+    // verify reset-in-flight flushes buffered data BEFORE close.
+    runtime.handleCommand({ t: 'pause-delivery', id: 'p-1', paused: true })
+    mockPty._onData('tail-output')
+    mockPty.emit('close')
+    assert.equal(emitted.length, 0)
+
+    runtime.handleCommand({ t: 'reset-in-flight', id: 'p-1' })
+    const eventNames = emitted.map(m => m.event)
+    assert.deepEqual(eventNames, ['data', 'close'])
+    assert.equal(Buffer.from(emitted[0].args[0]).toString('utf8'), 'tail-output')
+
+    // destroyAll kills remaining active sessions.
+    runtime.handleCommand({ t: 'spawn', id: 'p-2', args: ['/bin/sh', [], {}] })
+    runtime.destroyAll()
+    assert.deepEqual(spawned[1].pty.kills, ['default'])
+})
+
+test('PTYManager uses InProcessPTYHost on Linux/POSIX (default & legacy shared) and utilityProcess on Windows', async () => {
+    const origPlatform = Object.getOwnPropertyDescriptor(process, 'platform')
+    const setPlatform = value => Object.defineProperty(process, 'platform', { value, configurable: true })
+
+    try {
+        // 1. Linux with legacy 'shared' config -> must use InProcessPTYHost, NOT utilityProcess.fork
+        setPlatform('linux')
+        const ipcMain = new EventEmitter()
+        ipcMain.handle = () => {}
+        let forkCalls = 0
+        const utilityProcess = {
+            fork () {
+                forkCalls++
+                return Object.assign(new EventEmitter(), { postMessage () {}, kill () { return true } })
+            },
+        }
+        const commands = []
+        let destroyedAll = 0
+        class FakeRuntime {
+            constructor (send) { this.send = send }
+            handleCommand (cmd) {
+                commands.push(cmd)
+                if (cmd.t === 'spawn') {
+                    this.send({ t: 'spawned', id: cmd.id, pid: 9001 })
+                    this.send({ t: 'event', id: cmd.id, event: 'data', args: [Buffer.from('ok')] })
+                }
+            }
+            destroyAll () { destroyedAll++ }
+        }
+        const hostedConnection = loadModule('../app/lib/hostedConnection.ts', {
+            electron: { ipcMain },
+            './hostedConnectionCore': hostedConnectionCore,
+        })
+        const { PTYManager } = loadModule('../app/lib/pty.ts', {
+            electron: { ipcMain, utilityProcess },
+            uuid: { v4: () => 'linux-pty-1' },
+            './hostedConnection': hostedConnection,
+            './consoleListBridge': { runConsoleListProbe: async () => [] },
+            './ptyHostRuntime': { PTYHostRuntime: FakeRuntime },
+        })
+        const host = Object.assign(new MockHost(), {
+            configStore: { terminal: { ptyHostMode: 'shared' } },
+        })
+        const manager = new PTYManager()
+        manager.init(host)
+
+        const spawnEv = { sender: { id: 3 }, returnValue: null }
+        ipcMain.emit('pty:spawn', spawnEv, '/bin/bash', [], {})
+        assert.equal(spawnEv.returnValue, 'linux-pty-1')
+        assert.equal(forkCalls, 0)
+        // Spawn is deferred asynchronously so sendSync returns before spawn executes,
+        // while subsequent write/resize stay strictly FIFO behind spawn.
+        assert.equal(commands.length, 0)
+        ipcMain.emit('pty:write', { sender: { id: 3 } }, 'linux-pty-1', Buffer.from('ls\n'))
+        ipcMain.emit('pty:resize', { sender: { id: 3 } }, 'linux-pty-1', 80, 24)
+        await wait(20)
+        assert.deepEqual(commands.map(c => c.t), ['spawn', 'write', 'resize'])
+        assert.equal(host.sent.some(x => x.event === 'pty:linux-pty-1:data'), true)
+
+        manager.destroyAll()
+        assert.equal(destroyedAll, 1)
+
+        // 2. Windows with 'in-process' config -> must still use utilityProcess.fork (ConPTY isolation)
+        setPlatform('win32')
+        const ipcMainWin = new EventEmitter()
+        ipcMainWin.handle = () => {}
+        let winForkCalls = 0
+        const winUtilityProcess = {
+            fork () {
+                winForkCalls++
+                return Object.assign(new EventEmitter(), { postMessage () {}, kill () { return true } })
+            },
+        }
+        const hostedConnectionWin = loadModule('../app/lib/hostedConnection.ts', {
+            electron: { ipcMain: ipcMainWin },
+            './hostedConnectionCore': hostedConnectionCore,
+        })
+        const { PTYManager: WinPTYManager } = loadModule('../app/lib/pty.ts', {
+            electron: { ipcMain: ipcMainWin, utilityProcess: winUtilityProcess },
+            uuid: { v4: () => 'win-pty-1' },
+            './hostedConnection': hostedConnectionWin,
+            './consoleListBridge': { runConsoleListProbe: async () => [] },
+            './ptyHostRuntime': { PTYHostRuntime: FakeRuntime },
+        })
+        const winHost = Object.assign(new MockHost(), {
+            configStore: { terminal: { ptyHostMode: 'in-process' } },
+        })
+        const winManager = new WinPTYManager()
+        winManager.init(winHost)
+        const winSpawnEv = { sender: { id: 4 }, returnValue: null }
+        ipcMainWin.emit('pty:spawn', winSpawnEv, 'cmd.exe', [], {})
+        assert.equal(winSpawnEv.returnValue, 'win-pty-1')
+        assert.equal(winForkCalls, 1)
+        winManager.destroyAll()
+    } finally {
+        Object.defineProperty(process, 'platform', origPlatform)
+    }
+})
