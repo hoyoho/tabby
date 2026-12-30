@@ -107,6 +107,8 @@ class HostedPTY {
     private pty: nodePTY.IPty
     private outputQueue: PTYDataQueue
     private pidReporter: PTYPidReporter
+    private lastCols = 0
+    private lastRows = 0
     exited = false
     private closeReceived = false
     private killing = false
@@ -124,6 +126,11 @@ class HostedPTY {
         ...args: any[]
     ) {
         this.pty = spawnImpl(...args)
+        const spawnOptions = args[2] as { cols?: number, rows?: number } | undefined
+        if (typeof spawnOptions?.cols === 'number' && spawnOptions.cols > 0 && typeof spawnOptions.rows === 'number' && spawnOptions.rows > 0) {
+            this.lastCols = spawnOptions.cols
+            this.lastRows = spawnOptions.rows
+        }
         this.pidReporter = observePTYPid(this.pty as any, pid => {
             this.send({ t: 'spawned', id: this.id, pid })
         })
@@ -184,8 +191,13 @@ class HostedPTY {
         if (!(this.pty as any)._writable) {
             return
         }
+        if (columns === this.lastCols && rows === this.lastRows) {
+            return
+        }
         try {
             this.pty.resize(columns, rows)
+            this.lastCols = columns
+            this.lastRows = rows
         } catch {
             // The pty may have exited between the flag check and the call
         }

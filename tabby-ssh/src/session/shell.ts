@@ -259,8 +259,17 @@ export class SSHShellSession extends BaseSession {
         return this.shell?.id ?? null
     }
 
+    private lastSentSize: { columns: number, rows: number }|null = null
+
     resize (columns: number, rows: number): void {
-        this.shell?.resizePTY({
+        if (!this.shell || !(columns > 0) || !(rows > 0)) {
+            return
+        }
+        if (this.lastSentSize && this.lastSentSize.columns === columns && this.lastSentSize.rows === rows) {
+            return
+        }
+        this.lastSentSize = { columns, rows }
+        this.shell.resizePTY({
             columns,
             rows,
         })

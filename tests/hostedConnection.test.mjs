@@ -1899,15 +1899,22 @@ test('PTYHostRuntime handles spawn, paused transfer drain order, kill, and spawn
     runtime.handleCommand({ t: 'spawn', id: 'p-err', args: ['fail-shell', [], {}] })
     assert.deepEqual(emitted.shift(), { t: 'error', id: 'p-err', message: 'ENOENT' })
 
-    runtime.handleCommand({ t: 'spawn', id: 'p-1', args: ['/bin/bash', [], {}] })
+    runtime.handleCommand({ t: 'spawn', id: 'p-1', args: ['/bin/bash', [], { cols: 80, rows: 24 }] })
     assert.equal(spawned.length, 1)
     assert.deepEqual(emitted.shift(), { t: 'spawned', id: 'p-1', pid: 4321 })
 
     const mockPty = spawned[0].pty
     runtime.handleCommand({ t: 'write', id: 'p-1', data: Buffer.from('sudo id\n') })
+    // Redundant resize matching initial spawn dimensions must be skipped.
+    runtime.handleCommand({ t: 'resize', id: 'p-1', cols: 80, rows: 24 })
+    runtime.handleCommand({ t: 'resize', id: 'p-1', cols: 120, rows: 40 })
+    // Duplicate resize to the same dimensions must also be skipped.
+    runtime.handleCommand({ t: 'resize', id: 'p-1', cols: 120, rows: 40 })
+    // Distinct dimensions (e.g. nudgeSessionRepaint rows-1 -> rows) must pass through.
+    runtime.handleCommand({ t: 'resize', id: 'p-1', cols: 120, rows: 39 })
     runtime.handleCommand({ t: 'resize', id: 'p-1', cols: 120, rows: 40 })
     assert.deepEqual(mockPty.writes, ['sudo id\n'])
-    assert.deepEqual(mockPty.resizes, [[120, 40]])
+    assert.deepEqual(mockPty.resizes, [[120, 40], [120, 39], [120, 40]])
 
     // Pause delivery during cross-window transfer, emit data + close, and
     // verify reset-in-flight flushes buffered data BEFORE close.
@@ -2024,4 +2031,82 @@ test('PTYManager uses InProcessPTYHost on Linux/POSIX (default & legacy shared) 
     } finally {
         Object.defineProperty(process, 'platform', origPlatform)
     }
+})
+
+test('SSHShellSession.resize skips duplicate dimensions and forwards changed sizes', async () => {
+    const { Subject } = await import('rxjs')
+    const ipcRenderer = new EventEmitter()
+    const sent = []
+    ipcRenderer.send = (ch, ...args) => sent.push([ch, ...args])
+    ipcRenderer.sendSync = () => true
+    ipcRenderer.invoke = async () => 'ch-1'
+    ipcRenderer.off = ipcRenderer.removeListener.bind(ipcRenderer)
+
+    class StubBaseSession {
+        constructor (logger) {
+            this.logger = logger
+            this.open = false
+            this.middleware = []
+            this.destroyed = new Subject()
+        }
+        setLoginScriptsOptions () {}
+        emitOutput () {}
+        deferAck (fn) { fn() }
+        releaseRendererState () {}
+        async destroy () {}
+    }
+
+    const { SSHShellSession } = loadModule('../tabby-ssh/src/session/shell.ts', {
+        electron: { ipcRenderer },
+        '@angular/core': { Injector: class {} },
+        'tabby-core': { LogService: class {} },
+        'tabby-terminal': {
+            BaseSession: StubBaseSession,
+            UTF8SplitterMiddleware: class {},
+            InputProcessor: class {},
+            LoginScriptsSettings: {},
+        },
+        rxjs: { Subject },
+        'strip-ansi': s => s,
+        './ssh': { SSHSession: class {} },
+        '../api': {},
+        '../middleware/loginScripts': { LoginScriptsProcessor: class {} },
+    })
+
+    const injector = { get: () => ({ create: () => ({ debug () {}, info () {}, warn () {} }) }) }
+    const ssh = {
+        getID () { return 'conn-1' },
+        async openShellChannel () { return 'ch-1' },
+        willDestroy$: new Subject(),
+        ref () {},
+        unref () {},
+        releaseForTransfer () {},
+    }
+    const profile = { options: { host: 'example.com', port: 22, user: 'alice' } }
+    const session = new SSHShellSession(injector, ssh, profile)
+
+    // Before channel is wired, resize must be a no-op without poisoning lastSentSize.
+    session.resize(100, 30)
+    assert.equal(sent.length, 0)
+
+    await session.start()
+    sent.length = 0
+
+    session.resize(100, 30)
+    session.resize(100, 30)
+    session.resize(120, 30)
+    session.resize(120, 30)
+    session.resize(120, 29)
+    session.resize(120, 30)
+
+    assert.deepEqual(
+        sent.filter(([ch]) => ch === 'ssh:ch-resize'),
+        [
+            ['ssh:ch-resize', 'conn-1', 'ch-1', 100, 30],
+            ['ssh:ch-resize', 'conn-1', 'ch-1', 120, 30],
+            ['ssh:ch-resize', 'conn-1', 'ch-1', 120, 29],
+            ['ssh:ch-resize', 'conn-1', 'ch-1', 120, 30],
+        ],
+    )
+    await session.destroy()
 })

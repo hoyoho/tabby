@@ -226,7 +226,11 @@
     transition: none;
 }
 
-::ng-deep .no-animations split-tab > .child {
+// While the window is being resized, don't animate pane geometry — the 125ms
+// transition would otherwise emit intermediate ResizeObserver/fit frames even
+// on a single maximize/unmaximize click and cause terminal flicker.
+::ng-deep .resizing split-tab > .child,
+::ng-deep .resizing split-tab > .pane-tab-view {
     transition: none;
 }
 

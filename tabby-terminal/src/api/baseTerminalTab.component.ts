@@ -1,4 +1,4 @@
-import { Observable, Subject, first, auditTime, debounce, interval } from 'rxjs'
+import { Observable, Subject, first, debounce, debounceTime, interval } from 'rxjs'
 import { NgZone, OnInit, OnDestroy, Injector, ViewChild, ViewContainerRef, HostBinding, HostListener, Input, ElementRef, InjectFlags, Component } from '@angular/core'
 import { trigger, transition, style, animate, AnimationTriggerMetadata } from '@angular/animations'
 import { AppService, ConfigService, SessionTab, WorkspaceComponent, HostAppService, HotkeysService, NotificationsService, Platform, LogService, Logger, SubscriptionContainer, MenuItemOptions, PlatformService, HostWindowService, TranslateService, ThemesService, FullyDefined, ActionRegistry, ActionSurface, actionsToMenuItems } from 'tabby-core'
@@ -979,7 +979,15 @@ export class BaseTerminalTabComponent<P extends BaseTerminalProfile> extends Ses
             this.sendInput(data)
         })
 
-        this.termContainerSubscriptions.subscribe(this.frontend.resize$.pipe(auditTime(100)), ({ columns, rows }) => {
+        // Keep `this.size` synchronously up to date for initial/delayed/transfer
+        // callers, while debouncing backend PTY/SSH resizes so continuous window
+        // or splitter drags (and 125ms pane layout transitions) only emit a
+        // single SIGWINCH / ResizePseudoConsole once the final size settles.
+        this.termContainerSubscriptions.subscribe(this.frontend.resize$, ({ columns, rows }) => {
+            this.size = { columns, rows }
+        })
+
+        this.termContainerSubscriptions.subscribe(this.frontend.resize$.pipe(debounceTime(200)), ({ columns, rows }) => {
             this.logger.debug(`Resizing to ${columns}x${rows}`)
             this.size = { columns, rows }
             if (this.isTerminating) {

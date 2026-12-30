@@ -138,15 +138,6 @@ export class XTermFrontend extends Frontend {
                 showTopBorder: false,
             },
             reflowCursorLine: true,
-            windowsPty: process.platform === 'win32' ? {
-                // node-pty has no winpty backend: Windows sessions are always
-                // ConPTY, and `useBundledConPTY` only selects between the bundled
-                // DLL and the system one — a distinction xterm does not model.
-                backend: 'conpty',
-                buildNumber: this.configService.store.terminal.useBundledConPTY && isWindowsBuild(WIN_BUILD_BUNDLED_CONPTY_SUPPORTED)
-                    ? WIN_BUILD_CONPTY_REFLOW_SUPPORTED
-                    : getWindows10Build(),
-            } : undefined,
         })
         this.flowControl = new FlowControl(this.xterm)
         this.xtermCore = this.xterm['_core']
@@ -430,6 +421,7 @@ export class XTermFrontend extends Frontend {
             return
         }
         this.element = host
+        this.configureWindowsPty(profile)
 
         this.xterm.open(host)
         this.opened = true
@@ -973,8 +965,27 @@ export class XTermFrontend extends Frontend {
         }
     }
 
+    private configureWindowsPty (profile: BaseTerminalProfile): void {
+        // Only enable xterm's ConPTY heuristics/resize behavior for actual
+        // Windows local sessions — SSH/telnet/serial tabs on Windows talk to
+        // non-ConPTY remotes and should use standard POSIX reflow/scrollback.
+        const nextWindowsPty = process.platform === 'win32' && profile.type === 'local' ? {
+            // node-pty has no winpty backend: Windows local sessions are always
+            // ConPTY, and `useBundledConPTY` only selects between the bundled
+            // DLL and the system one — a distinction xterm does not model.
+            backend: 'conpty' as const,
+            buildNumber: this.configService.store.terminal.useBundledConPTY && isWindowsBuild(WIN_BUILD_BUNDLED_CONPTY_SUPPORTED)
+                ? WIN_BUILD_CONPTY_REFLOW_SUPPORTED
+                : getWindows10Build(),
+        } : {}
+        if (!deepEqual(this.xterm.options.windowsPty ?? {}, nextWindowsPty)) {
+            this.xterm.options.windowsPty = nextWindowsPty
+        }
+    }
+
     configure (profile: BaseTerminalProfile): void {
         const config = this.configService.store
+        this.configureWindowsPty(profile)
 
         setImmediate(() => {
             if (this.disposed || !this.opened) {
